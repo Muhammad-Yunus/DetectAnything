@@ -1,0 +1,6 @@
+{
+  "name": "DetectAnything",
+  "description": "End-to-end computer vision platform for SAM autodistill labeling, smart dataset preprocessing and augmentation, and YOLO model training.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

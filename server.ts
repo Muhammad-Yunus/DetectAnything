@@ -1,0 +1,1696 @@
+import 'dotenv/config';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import express from 'express';
+import sharp from 'sharp';
+import { createServer as createViteServer } from 'vite';
+import { eq, and, desc, asc, inArray } from 'drizzle-orm';
+import {
+  db,
+  getPool,
+  isDatabaseConfigured,
+  verifyDatabaseConnection,
+} from './src/db/index.ts';
+import {
+  users,
+  projects,
+  batches,
+  images,
+  annotations,
+  datasetVersions,
+  trainingRuns,
+  trainingEpochs,
+  type ProjectClassDef,
+  type PolygonPoint,
+} from './src/db/schema.ts';
+import {
+  hashPassword,
+  verifyPassword,
+  createSession,
+  revokeSession,
+  setSessionCookie,
+  clearSessionCookie,
+  resolveSessionUser,
+  requireAuth,
+  type AuthenticatedRequest,
+} from './src/server/auth.ts';
+import {
+  putStorageObject,
+  getStorageObject,
+  deleteStorageObject,
+  getStorageConfigSummary,
+} from './src/server/storage.ts';
+import {
+  runAutodistillOnImage,
+  runAutodistillBatch,
+  getVisionEngineStatus,
+  prepareVisionModels,
+} from './src/server/autodistill.ts';
+import {
+  buildSmartPipelinePlan,
+  runSmartTrainingPipeline,
+  createDatasetZipStream,
+  buildDataYaml,
+} from './src/server/pipeline.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const UPLOAD_TEMP_ROOT = path.resolve(os.tmpdir(), 'detectanything-chunks');
+
+const DEFAULT_PALETTE = [
+  '#D4FF00',
+  '#38BDF8',
+  '#A855F7',
+  '#F97316',
+  '#10B981',
+  '#F43F5E',
+];
+
+function slugify(input: string): string {
+  return (
+    input
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '') || 'project'
+  );
+}
+
+function sanitizeFilename(name: string): string {
+  const base = path.basename(name || 'image.jpg').replace(/[^a-zA-Z0-9._()-]/g, '_');
+  return base.slice(0, 120) || 'image.jpg';
+}
+
+function isValidUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+interface PendingUploadMeta {
+  uploadId: string;
+  userId: string;
+  projectId: string;
+  batchId: string;
+  filename: string;
+  mimeType: string;
+  totalSize: number;
+  totalChunks: number;
+}
+
+const pendingUploads = new Map<string, PendingUploadMeta>();
+
+async function verifyProjectOwnership(projectId: string, userId: string) {
+  if (!isValidUuid(projectId)) return null;
+  const rows = await db
+    .select()
+    .from(projects)
+    .where(and(eq(projects.id, projectId), eq(projects.userId, userId)))
+    .limit(1);
+  return rows[0] || null;
+}
+
+async function ensureTablesIfConnected(): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  const pool = getPool();
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS da_users (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      email text NOT NULL UNIQUE,
+      name text NOT NULL,
+      password_hash text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS da_sessions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES da_users(id) ON DELETE CASCADE,
+      token_hash text NOT NULL UNIQUE,
+      expires_at timestamptz NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS da_projects (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES da_users(id) ON DELETE CASCADE,
+      name text NOT NULL,
+      slug text NOT NULL,
+      task_type text NOT NULL,
+      base_model text NOT NULL,
+      target_model text NOT NULL,
+      classes jsonb NOT NULL DEFAULT '[]'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS da_batches (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      project_id uuid NOT NULL REFERENCES da_projects(id) ON DELETE CASCADE,
+      name text NOT NULL,
+      status text NOT NULL DEFAULT 'ready',
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS da_images (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      project_id uuid NOT NULL REFERENCES da_projects(id) ON DELETE CASCADE,
+      batch_id uuid REFERENCES da_batches(id) ON DELETE SET NULL,
+      filename text NOT NULL,
+      mime_type text NOT NULL,
+      size_bytes integer NOT NULL,
+      width integer NOT NULL,
+      height integer NOT NULL,
+      storage_key text NOT NULL,
+      storage_bucket text NOT NULL,
+      storage_backend text NOT NULL,
+      status text NOT NULL DEFAULT 'unannotated',
+      split text NOT NULL DEFAULT 'train',
+      labeled_by text NOT NULL DEFAULT 'manual',
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS da_annotations (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      image_id uuid NOT NULL REFERENCES da_images(id) ON DELETE CASCADE,
+      project_id uuid NOT NULL REFERENCES da_projects(id) ON DELETE CASCADE,
+      class_name text NOT NULL,
+      class_id integer NOT NULL DEFAULT 0,
+      type text NOT NULL DEFAULT 'polygon',
+      x real NOT NULL,
+      y real NOT NULL,
+      w real NOT NULL,
+      h real NOT NULL,
+      points jsonb NOT NULL DEFAULT '[]'::jsonb,
+      confidence real NOT NULL DEFAULT 1.0,
+      source text NOT NULL DEFAULT 'autodistill',
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS da_dataset_versions (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      project_id uuid NOT NULL REFERENCES da_projects(id) ON DELETE CASCADE,
+      version_number integer NOT NULL,
+      name text NOT NULL,
+      train_count integer NOT NULL,
+      valid_count integer NOT NULL,
+      test_count integer NOT NULL,
+      total_augmented_images integer NOT NULL,
+      preprocessing_config jsonb NOT NULL DEFAULT '[]'::jsonb,
+      augmentation_config jsonb NOT NULL DEFAULT '[]'::jsonb,
+      manifest_key text,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE IF NOT EXISTS da_training_runs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      project_id uuid NOT NULL REFERENCES da_projects(id) ON DELETE CASCADE,
+      version_id uuid NOT NULL REFERENCES da_dataset_versions(id) ON DELETE CASCADE,
+      target_model text NOT NULL,
+      base_model text NOT NULL,
+      task_type text NOT NULL,
+      status text NOT NULL DEFAULT 'queued',
+      current_epoch integer NOT NULL DEFAULT 0,
+      total_epochs integer NOT NULL DEFAULT 50,
+      map50 real NOT NULL DEFAULT 0,
+      precision real NOT NULL DEFAULT 0,
+      recall real NOT NULL DEFAULT 0,
+      box_loss real NOT NULL DEFAULT 0,
+      class_loss real NOT NULL DEFAULT 0,
+      object_loss real NOT NULL DEFAULT 0,
+      weights_key text,
+      error_message text,
+      started_at timestamptz NOT NULL DEFAULT now(),
+      completed_at timestamptz
+    );
+    CREATE TABLE IF NOT EXISTS da_training_epochs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      run_id uuid NOT NULL REFERENCES da_training_runs(id) ON DELETE CASCADE,
+      epoch integer NOT NULL,
+      map50 real NOT NULL,
+      precision real NOT NULL,
+      recall real NOT NULL,
+      box_loss real NOT NULL,
+      class_loss real NOT NULL,
+      object_loss real NOT NULL
+    );
+  `);
+}
+
+async function startServer() {
+  await fs.mkdir(UPLOAD_TEMP_ROOT, { recursive: true });
+  const dbStatus = await verifyDatabaseConnection();
+  if (dbStatus.ok) {
+    await ensureTablesIfConnected().catch((err) =>
+      console.warn('[DB] Schema ensure warning:', err instanceof Error ? err.message : err)
+    );
+    console.log('[DB] Connected to PostgreSQL via Drizzle ORM');
+  } else {
+    console.warn('[DB] PostgreSQL not connected on startup:', dbStatus.error);
+  }
+
+  const app = express();
+  app.set('trust proxy', 1);
+
+  app.use(express.json({ limit: '25mb' }));
+
+  // ==========================================
+  // HEALTH & SYSTEM CONFIG
+  // ==========================================
+  app.get('/api/health', async (_req, res) => {
+    const [status, visionEngine] = await Promise.all([
+      verifyDatabaseConnection(),
+      getVisionEngineStatus(),
+    ]);
+    res.json({
+      ok: true,
+      databaseConfigured: status.configured,
+      databaseConnected: status.ok,
+      databaseError: status.error || null,
+      database: 'postgresql',
+      storage: getStorageConfigSummary(),
+      visionEngine,
+    });
+  });
+
+  app.get('/api/vision/status', requireAuth, async (_req, res) => {
+    const visionEngine = await getVisionEngineStatus();
+    res.json(visionEngine);
+  });
+
+  app.post('/api/vision/prepare', requireAuth, async (_req, res) => {
+    try {
+      const result = await prepareVisionModels();
+      res.json(result);
+    } catch (err) {
+      console.error('Vision model prepare error:', err);
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to download Grounding DINO + SAM ONNX weights',
+      });
+    }
+  });
+
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/health') {
+      next();
+      return;
+    }
+    if (!isDatabaseConfigured()) {
+      res.status(503).json({
+        error:
+          'PostgreSQL is not configured yet. Please add DB_HOST, DB_PORT, DB_NAME, DB_USER, and DB_PASSWORD in Settings > Secrets.',
+      });
+      return;
+    }
+    next();
+  });
+
+  // ==========================================
+  // AUTHENTICATION ROUTES
+  // ==========================================
+  app.post('/api/auth/register', async (req, res) => {
+    try {
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const name = String(req.body?.name || '').trim();
+      const password = String(req.body?.password || '');
+
+      if (!email || !email.includes('@')) {
+        res.status(400).json({ error: 'Valid email address is required.' });
+        return;
+      }
+      if (!name || name.length < 2) {
+        res.status(400).json({ error: 'Display name must be at least 2 characters.' });
+        return;
+      }
+      if (password.length < 8) {
+        res.status(400).json({ error: 'Password must be at least 8 characters.' });
+        return;
+      }
+
+      const existing = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+      if (existing.length > 0) {
+        res.status(409).json({ error: 'An account with this email already exists.' });
+        return;
+      }
+
+      const passwordHash = await hashPassword(password);
+      const [created] = await db
+        .insert(users)
+        .values({ email, name, passwordHash })
+        .returning({ id: users.id, email: users.email, name: users.name });
+
+      const { rawToken, expiresAt } = await createSession(created.id);
+      setSessionCookie(res, rawToken, expiresAt);
+
+      res.status(201).json({ token: rawToken, user: created });
+    } catch (err) {
+      console.error('Register error:', err);
+      res.status(500).json({ error: 'Failed to create account.' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const email = String(req.body?.email || '').trim().toLowerCase();
+      const password = String(req.body?.password || '');
+
+      if (!email || !password) {
+        res.status(400).json({ error: 'Email and password are required.' });
+        return;
+      }
+
+      const [found] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+
+      if (!found || !(await verifyPassword(password, found.passwordHash))) {
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
+
+      const { rawToken, expiresAt } = await createSession(found.id);
+      setSessionCookie(res, rawToken, expiresAt);
+
+      res.json({
+        token: rawToken,
+        user: { id: found.id, email: found.email, name: found.name },
+      });
+    } catch (err) {
+      console.error('Login error:', err);
+      res.status(500).json({ error: 'Sign in failed.' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    const { token } = await resolveSessionUser(req);
+    if (token) {
+      await revokeSession(token);
+    }
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', async (req, res) => {
+    const { user, token } = await resolveSessionUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Not authenticated' });
+      return;
+    }
+    res.json({ user, token });
+  });
+
+  // ==========================================
+  // PROJECTS CRUD
+  // ==========================================
+  app.get('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.user!.id;
+      const userProjects = await db
+        .select()
+        .from(projects)
+        .where(eq(projects.userId, userId))
+        .orderBy(desc(projects.updatedAt));
+
+      const enriched = await Promise.all(
+        userProjects.map(async (proj) => {
+          const projImages = await db
+            .select({ id: images.id, status: images.status })
+            .from(images)
+            .where(eq(images.projectId, proj.id))
+            .orderBy(desc(images.createdAt));
+
+          const projAnns = await db
+            .select({ id: annotations.id })
+            .from(annotations)
+            .where(eq(annotations.projectId, proj.id));
+
+          const runs = await db
+            .select()
+            .from(trainingRuns)
+            .where(eq(trainingRuns.projectId, proj.id))
+            .orderBy(desc(trainingRuns.startedAt))
+            .limit(1);
+
+          return {
+            ...proj,
+            imageCount: projImages.length,
+            approvedCount: projImages.filter((i) => i.status === 'approved').length,
+            annotationCount: projAnns.length,
+            thumbnailImageId: projImages[0]?.id || null,
+            latestRun: runs[0] || null,
+          };
+        })
+      );
+
+      res.json({
+        projects: enriched,
+        storage: getStorageConfigSummary(),
+      });
+    } catch (err) {
+      console.error('List projects error:', err);
+      res.status(500).json({ error: 'Failed to load projects' });
+    }
+  });
+
+  app.post('/api/projects', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.user!.id;
+      const name = String(req.body?.name || '').trim();
+      const taskType =
+        req.body?.taskType === 'object-detection'
+          ? 'object-detection'
+          : 'instance-segmentation';
+      const baseModel = String(req.body?.baseModel || 'SAM 3').trim();
+      const targetModel = String(req.body?.targetModel || 'YOLOv11n').trim();
+      const rawClasses = Array.isArray(req.body?.classes) ? req.body.classes : [];
+
+      if (!name || name.length < 2) {
+        res.status(400).json({ error: 'Project name is required.' });
+        return;
+      }
+
+      const classes: ProjectClassDef[] = rawClasses
+        .filter((c: { name?: string }) => c && String(c.name || '').trim())
+        .map((c: { name: string; prompt?: string; color?: string }, idx: number) => ({
+          id: crypto.randomUUID(),
+          name: String(c.name).trim(),
+          prompt: String(c.prompt || c.name).trim(),
+          color: c.color || DEFAULT_PALETTE[idx % DEFAULT_PALETTE.length],
+        }));
+
+      if (classes.length === 0) {
+        res.status(400).json({ error: 'Provide at least one object class to detect.' });
+        return;
+      }
+
+      const slug = `${slugify(name)}-${crypto.randomBytes(2).toString('hex')}`;
+      const [created] = await db
+        .insert(projects)
+        .values({
+          userId,
+          name,
+          slug,
+          taskType,
+          baseModel,
+          targetModel,
+          classes,
+        })
+        .returning();
+
+      res.status(201).json({ project: created });
+    } catch (err) {
+      console.error('Create project error:', err);
+      res.status(500).json({ error: 'Failed to create project' });
+    }
+  });
+
+  app.get('/api/projects/:projectId', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const proj = await verifyProjectOwnership(
+        String(req.params.projectId),
+        req.user!.id
+      );
+      if (!proj) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+
+      const [projBatches, projImages, projAnnotations, projVersions, projRuns] =
+        await Promise.all([
+          db
+            .select()
+            .from(batches)
+            .where(eq(batches.projectId, proj.id))
+            .orderBy(desc(batches.createdAt)),
+          db
+            .select()
+            .from(images)
+            .where(eq(images.projectId, proj.id))
+            .orderBy(desc(images.createdAt)),
+          db
+            .select()
+            .from(annotations)
+            .where(eq(annotations.projectId, proj.id))
+            .orderBy(asc(annotations.createdAt)),
+          db
+            .select()
+            .from(datasetVersions)
+            .where(eq(datasetVersions.projectId, proj.id))
+            .orderBy(desc(datasetVersions.versionNumber)),
+          db
+            .select()
+            .from(trainingRuns)
+            .where(eq(trainingRuns.projectId, proj.id))
+            .orderBy(desc(trainingRuns.startedAt)),
+        ]);
+
+      const widths = projImages.map((i) => i.width).sort((a, b) => a - b);
+      const heights = projImages.map((i) => i.height).sort((a, b) => a - b);
+      const medianWidth = widths.length ? widths[Math.floor(widths.length / 2)] : 640;
+      const medianHeight = heights.length ? heights[Math.floor(heights.length / 2)] : 640;
+
+      const smartPlan = buildSmartPipelinePlan({
+        imageCount: projImages.filter((i) => i.status !== 'rejected').length,
+        medianWidth,
+        medianHeight,
+        taskType: proj.taskType,
+      });
+
+      res.json({
+        project: proj,
+        batches: projBatches,
+        images: projImages,
+        annotations: projAnnotations,
+        versions: projVersions,
+        trainingRuns: projRuns,
+        smartPlan,
+        storage: getStorageConfigSummary(),
+      });
+    } catch (err) {
+      console.error('Get project error:', err);
+      res.status(500).json({ error: 'Failed to load project workspace' });
+    }
+  });
+
+  app.patch('/api/projects/:projectId', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const proj = await verifyProjectOwnership(
+        String(req.params.projectId),
+        req.user!.id
+      );
+      if (!proj) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+
+      const updates: Partial<typeof projects.$inferInsert> = {
+        updatedAt: new Date(),
+      };
+      if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+        updates.name = req.body.name.trim();
+      }
+      if (
+        req.body?.taskType === 'object-detection' ||
+        req.body?.taskType === 'instance-segmentation'
+      ) {
+        updates.taskType = req.body.taskType;
+      }
+      if (typeof req.body?.baseModel === 'string' && req.body.baseModel.trim()) {
+        updates.baseModel = req.body.baseModel.trim();
+      }
+      if (typeof req.body?.targetModel === 'string' && req.body.targetModel.trim()) {
+        updates.targetModel = req.body.targetModel.trim();
+      }
+      if (Array.isArray(req.body?.classes)) {
+        const cleanClasses: ProjectClassDef[] = req.body.classes
+          .filter((c: { name?: string }) => c && String(c.name || '').trim())
+          .map((c: { id?: string; name: string; prompt?: string; color?: string }, idx: number) => ({
+            id: c.id || crypto.randomUUID(),
+            name: String(c.name).trim(),
+            prompt: String(c.prompt || c.name).trim(),
+            color: c.color || DEFAULT_PALETTE[idx % DEFAULT_PALETTE.length],
+          }));
+        if (cleanClasses.length > 0) {
+          updates.classes = cleanClasses;
+        }
+      }
+
+      const [updated] = await db
+        .update(projects)
+        .set(updates)
+        .where(eq(projects.id, proj.id))
+        .returning();
+
+      res.json({ project: updated });
+    } catch (err) {
+      console.error('Update project error:', err);
+      res.status(500).json({ error: 'Failed to update project' });
+    }
+  });
+
+  app.delete('/api/projects/:projectId', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const proj = await verifyProjectOwnership(
+        String(req.params.projectId),
+        req.user!.id
+      );
+      if (!proj) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+
+      const projImages = await db
+        .select()
+        .from(images)
+        .where(eq(images.projectId, proj.id));
+      for (const img of projImages) {
+        await deleteStorageObject(img.storageKey, img.storageBucket, img.storageBackend);
+      }
+
+      await db.delete(projects).where(eq(projects.id, proj.id));
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete project error:', err);
+      res.status(500).json({ error: 'Failed to delete project' });
+    }
+  });
+
+  // ==========================================
+  // CHUNKED PER-IMAGE UPLOAD TO RUSTFS
+  // ==========================================
+  app.post(
+    '/api/projects/:projectId/uploads/init',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const filename = sanitizeFilename(String(req.body?.filename || 'image.jpg'));
+        const mimeType = String(req.body?.mimeType || 'image/jpeg');
+        const totalSize = Number(req.body?.totalSize || 0);
+        const totalChunks = Math.max(1, Number(req.body?.totalChunks || 1));
+        const batchName = String(req.body?.batchName || '').trim();
+        let batchId = typeof req.body?.batchId === 'string' ? req.body.batchId : '';
+
+        if (!mimeType.startsWith('image/')) {
+          res.status(400).json({ error: 'Only image files are allowed.' });
+          return;
+        }
+        if (totalSize <= 0 || totalSize > 30 * 1024 * 1024) {
+          res.status(400).json({ error: 'Image file size must be between 1 byte and 30 MB.' });
+          return;
+        }
+
+        if (!batchId || !isValidUuid(batchId)) {
+          const nowLabel = new Date().toLocaleString('en-US', {
+            month: '2-digit',
+            day: '2-digit',
+            year: '2-digit',
+            hour: 'numeric',
+            minute: '2-digit',
+          });
+          const [createdBatch] = await db
+            .insert(batches)
+            .values({
+              projectId: proj.id,
+              name: batchName || `Uploaded on ${nowLabel}`,
+              status: 'ready',
+            })
+            .returning();
+          batchId = createdBatch.id;
+        }
+
+        const uploadId = crypto.randomUUID();
+        const uploadDir = path.resolve(UPLOAD_TEMP_ROOT, uploadId);
+        if (!uploadDir.startsWith(UPLOAD_TEMP_ROOT + path.sep)) {
+          res.status(400).json({ error: 'Invalid upload identifier' });
+          return;
+        }
+        await fs.mkdir(uploadDir, { recursive: true });
+
+        pendingUploads.set(uploadId, {
+          uploadId,
+          userId: req.user!.id,
+          projectId: proj.id,
+          batchId,
+          filename,
+          mimeType,
+          totalSize,
+          totalChunks,
+        });
+
+        res.json({ uploadId, batchId });
+      } catch (err) {
+        console.error('Upload init error:', err);
+        res.status(500).json({ error: 'Failed to initialize chunked upload' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/uploads/:uploadId/chunk',
+    requireAuth,
+    express.raw({ type: 'application/octet-stream', limit: '5mb' }),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const uploadId = String(req.params.uploadId);
+        if (!isValidUuid(uploadId)) {
+          res.status(400).json({ error: 'Invalid uploadId' });
+          return;
+        }
+        const meta = pendingUploads.get(uploadId);
+        if (!meta || meta.userId !== req.user!.id) {
+          res.status(404).json({ error: 'Upload session not found' });
+          return;
+        }
+
+        const chunkIndex = Number(req.headers['x-chunk-index']);
+        if (
+          !Number.isInteger(chunkIndex) ||
+          chunkIndex < 0 ||
+          chunkIndex >= meta.totalChunks
+        ) {
+          res.status(400).json({ error: 'Invalid chunk index' });
+          return;
+        }
+
+        const chunkBuf = Buffer.isBuffer(req.body)
+          ? req.body
+          : Buffer.from(String(req.body?.data || ''), 'base64');
+
+        const uploadDir = path.resolve(UPLOAD_TEMP_ROOT, uploadId);
+        const chunkPath = path.resolve(uploadDir, `chunk_${chunkIndex}`);
+        if (!chunkPath.startsWith(uploadDir + path.sep)) {
+          res.status(400).json({ error: 'Invalid chunk path' });
+          return;
+        }
+
+        await fs.writeFile(chunkPath, chunkBuf);
+        res.json({ ok: true, chunkIndex });
+      } catch (err) {
+        console.error('Upload chunk error:', err);
+        res.status(500).json({ error: 'Failed to store image chunk' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/uploads/:uploadId/complete',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const uploadId = String(req.params.uploadId);
+      if (!isValidUuid(uploadId)) {
+        res.status(400).json({ error: 'Invalid uploadId' });
+        return;
+      }
+      const meta = pendingUploads.get(uploadId);
+      if (!meta || meta.userId !== req.user!.id) {
+        res.status(404).json({ error: 'Upload session not found' });
+        return;
+      }
+
+      const uploadDir = path.resolve(UPLOAD_TEMP_ROOT, uploadId);
+      try {
+        const buffers: Buffer[] = [];
+        for (let i = 0; i < meta.totalChunks; i++) {
+          const chunkPath = path.resolve(uploadDir, `chunk_${i}`);
+          if (!chunkPath.startsWith(uploadDir + path.sep)) {
+            throw new Error('Invalid chunk path');
+          }
+          buffers.push(await fs.readFile(chunkPath));
+        }
+
+        const fullBuffer = Buffer.concat(buffers);
+        const imageMeta = await sharp(fullBuffer).rotate().metadata();
+        const width = imageMeta.width || 640;
+        const height = imageMeta.height || 640;
+
+        const existingImages = await db
+          .select({ id: images.id })
+          .from(images)
+          .where(eq(images.projectId, meta.projectId));
+
+        const idx = existingImages.length;
+        const mod = idx % 10;
+        const split = mod < 7 ? 'train' : mod < 9 ? 'valid' : 'test';
+
+        const imageId = crypto.randomUUID();
+        const storageKey = `projects/${meta.projectId}/raw/${imageId}_${meta.filename}`;
+        const stored = await putStorageObject(storageKey, fullBuffer, meta.mimeType);
+
+        const [createdImage] = await db
+          .insert(images)
+          .values({
+            id: imageId,
+            projectId: meta.projectId,
+            batchId: meta.batchId,
+            filename: meta.filename,
+            mimeType: meta.mimeType,
+            sizeBytes: fullBuffer.length,
+            width,
+            height,
+            storageKey: stored.key,
+            storageBucket: stored.bucket,
+            storageBackend: stored.backend,
+            status: 'unannotated',
+            split,
+            labeledBy: 'manual',
+          })
+          .returning();
+
+        await db
+          .update(projects)
+          .set({ updatedAt: new Date() })
+          .where(eq(projects.id, meta.projectId));
+
+        res.status(201).json({ image: createdImage });
+      } catch (err) {
+        console.error('Upload complete error:', err);
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to assemble uploaded image',
+        });
+      } finally {
+        pendingUploads.delete(uploadId);
+        await fs.rm(uploadDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  );
+
+  app.get('/api/images/:imageId/file', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const imageId = String(req.params.imageId);
+      if (!isValidUuid(imageId)) {
+        res.status(400).json({ error: 'Invalid image ID' });
+        return;
+      }
+
+      const [img] = await db
+        .select()
+        .from(images)
+        .where(eq(images.id, imageId))
+        .limit(1);
+      if (!img) {
+        res.status(404).json({ error: 'Image not found' });
+        return;
+      }
+
+      const proj = await verifyProjectOwnership(img.projectId, req.user!.id);
+      if (!proj) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+
+      const buf = await getStorageObject(img.storageKey, img.storageBucket, img.storageBackend);
+      res.setHeader('Content-Type', img.mimeType || 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.send(buf);
+    } catch (err) {
+      console.error('Serve image error:', err);
+      res.status(404).json({ error: 'Image file could not be loaded from storage' });
+    }
+  });
+
+  app.delete('/api/images/:imageId', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const imageId = String(req.params.imageId);
+      if (!isValidUuid(imageId)) {
+        res.status(400).json({ error: 'Invalid image ID' });
+        return;
+      }
+
+      const [img] = await db
+        .select()
+        .from(images)
+        .where(eq(images.id, imageId))
+        .limit(1);
+      if (!img) {
+        res.status(404).json({ error: 'Image not found' });
+        return;
+      }
+
+      const proj = await verifyProjectOwnership(img.projectId, req.user!.id);
+      if (!proj) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+
+      await deleteStorageObject(img.storageKey, img.storageBucket, img.storageBackend);
+      await db.delete(images).where(eq(images.id, img.id));
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete image error:', err);
+      res.status(500).json({ error: 'Failed to delete image' });
+    }
+  });
+
+  // ==========================================
+  // AUTODISTILL & MANUAL ANNOTATION ROUTES
+  // ==========================================
+  app.post(
+    '/api/projects/:projectId/autodistill',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const requestedImageIds: string[] = Array.isArray(req.body?.imageIds)
+          ? req.body.imageIds.filter((id: string) => isValidUuid(id))
+          : [];
+        const autoApprove = Boolean(req.body?.autoApprove);
+        const overrideClasses = Array.isArray(req.body?.classes)
+          ? (req.body.classes as ProjectClassDef[])
+          : proj.classes;
+
+        if (overrideClasses.length === 0) {
+          res.status(400).json({ error: 'Add at least one class & prompt before running Autodistill.' });
+          return;
+        }
+
+        // Persist updated class prompts if provided
+        if (Array.isArray(req.body?.classes) && overrideClasses.length > 0) {
+          await db
+            .update(projects)
+            .set({ classes: overrideClasses, updatedAt: new Date() })
+            .where(eq(projects.id, proj.id));
+        }
+
+        let targetImages = await db
+          .select()
+          .from(images)
+          .where(eq(images.projectId, proj.id));
+
+        if (requestedImageIds.length > 0) {
+          targetImages = targetImages.filter((i) => requestedImageIds.includes(i.id));
+        }
+
+        if (targetImages.length === 0) {
+          res.status(400).json({ error: 'No images found to auto-label.' });
+          return;
+        }
+
+        const loadedImages: Array<{
+          row: (typeof targetImages)[number];
+          buffer: Buffer;
+        }> = [];
+        for (const img of targetImages) {
+          const buf = await getStorageObject(
+            img.storageKey,
+            img.storageBucket,
+            img.storageBackend
+          );
+          loadedImages.push({ row: img, buffer: buf });
+        }
+
+        const batchOutputs = await runAutodistillBatch({
+          images: loadedImages.map((item) => ({
+            imageId: item.row.id,
+            imageBuffer: item.buffer,
+            mimeType: item.row.mimeType,
+          })),
+          classes: overrideClasses,
+          taskType: proj.taskType,
+          baseModel: proj.baseModel,
+        });
+
+        const outputById = new Map(
+          batchOutputs.map((o) => [o.imageId, o.detections])
+        );
+        const engineUsed = batchOutputs[0]?.engine || 'Grounding DINO + SlimSAM (ONNX)';
+        const results: Array<{ imageId: string; filename: string; detections: number }> = [];
+
+        for (const { row: img } of loadedImages) {
+          const detections = outputById.get(img.id) || [];
+
+          // Replace previous autodistill annotations on this image
+          await db
+            .delete(annotations)
+            .where(eq(annotations.imageId, img.id));
+
+          if (detections.length > 0) {
+            await db.insert(annotations).values(
+              detections.map((d) => ({
+                imageId: img.id,
+                projectId: proj.id,
+                className: d.className,
+                classId: d.classId,
+                type: proj.taskType === 'instance-segmentation' ? 'polygon' : 'bbox',
+                x: d.x,
+                y: d.y,
+                w: d.w,
+                h: d.h,
+                points: d.points,
+                confidence: d.confidence,
+                source: 'autodistill',
+              }))
+            );
+          }
+
+          await db
+            .update(images)
+            .set({
+              status: autoApprove ? 'approved' : 'todo',
+              labeledBy: 'autodistill',
+            })
+            .where(eq(images.id, img.id));
+
+          results.push({
+            imageId: img.id,
+            filename: img.filename,
+            detections: detections.length,
+          });
+        }
+
+        res.json({ ok: true, engine: engineUsed, results });
+      } catch (err) {
+        console.error('Autodistill batch error:', err);
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Autodistill inference failed',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/images/:imageId/autodistill',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const imageId = String(req.params.imageId);
+        if (!isValidUuid(imageId)) {
+          res.status(400).json({ error: 'Invalid image ID' });
+          return;
+        }
+        const [img] = await db
+          .select()
+          .from(images)
+          .where(eq(images.id, imageId))
+          .limit(1);
+        if (!img) {
+          res.status(404).json({ error: 'Image not found' });
+          return;
+        }
+        const proj = await verifyProjectOwnership(img.projectId, req.user!.id);
+        if (!proj) {
+          res.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+
+        const buf = await getStorageObject(img.storageKey, img.storageBucket, img.storageBackend);
+        const detections = await runAutodistillOnImage({
+          imageBuffer: buf,
+          mimeType: img.mimeType,
+          classes: proj.classes,
+          taskType: proj.taskType,
+          baseModel: proj.baseModel,
+        });
+
+        await db.delete(annotations).where(eq(annotations.imageId, img.id));
+        let inserted: Array<typeof annotations.$inferSelect> = [];
+        if (detections.length > 0) {
+          inserted = await db
+            .insert(annotations)
+            .values(
+              detections.map((d) => ({
+                imageId: img.id,
+                projectId: proj.id,
+                className: d.className,
+                classId: d.classId,
+                type: proj.taskType === 'instance-segmentation' ? 'polygon' : 'bbox',
+                x: d.x,
+                y: d.y,
+                w: d.w,
+                h: d.h,
+                points: d.points,
+                confidence: d.confidence,
+                source: 'autodistill',
+              }))
+            )
+            .returning();
+        }
+
+        await db
+          .update(images)
+          .set({ labeledBy: 'autodistill', status: img.status === 'unannotated' ? 'todo' : img.status })
+          .where(eq(images.id, img.id));
+
+        res.json({ annotations: inserted });
+      } catch (err) {
+        console.error('Single image autodistill error:', err);
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'AI object detection failed',
+        });
+      }
+    }
+  );
+
+  app.put(
+    '/api/images/:imageId/annotations',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const imageId = String(req.params.imageId);
+        if (!isValidUuid(imageId)) {
+          res.status(400).json({ error: 'Invalid image ID' });
+          return;
+        }
+        const [img] = await db
+          .select()
+          .from(images)
+          .where(eq(images.id, imageId))
+          .limit(1);
+        if (!img) {
+          res.status(404).json({ error: 'Image not found' });
+          return;
+        }
+        const proj = await verifyProjectOwnership(img.projectId, req.user!.id);
+        if (!proj) {
+          res.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+
+        const incoming = Array.isArray(req.body?.annotations) ? req.body.annotations : [];
+        const newStatus =
+          typeof req.body?.status === 'string' &&
+          ['unannotated', 'todo', 'approved', 'rejected'].includes(req.body.status)
+            ? req.body.status
+            : img.status;
+
+        await db.delete(annotations).where(eq(annotations.imageId, img.id));
+
+        let saved: Array<typeof annotations.$inferSelect> = [];
+        if (incoming.length > 0) {
+          const rowsToInsert = incoming.map(
+            (a: {
+              className: string;
+              classId?: number;
+              type?: string;
+              x: number;
+              y: number;
+              w: number;
+              h: number;
+              points?: PolygonPoint[];
+              confidence?: number;
+              source?: string;
+            }) => {
+              const clsIdx = proj.classes.findIndex((c) => c.name === a.className);
+              return {
+                imageId: img.id,
+                projectId: proj.id,
+                className: a.className || proj.classes[0]?.name || 'object',
+                classId: clsIdx >= 0 ? clsIdx : Number(a.classId || 0),
+                type: a.type === 'bbox' ? 'bbox' : 'polygon',
+                x: Math.max(0, Math.min(1, Number(a.x || 0))),
+                y: Math.max(0, Math.min(1, Number(a.y || 0))),
+                w: Math.max(0.005, Math.min(1, Number(a.w || 0.05))),
+                h: Math.max(0.005, Math.min(1, Number(a.h || 0.05))),
+                points: Array.isArray(a.points) ? a.points : [],
+                confidence: Number(a.confidence ?? 1.0),
+                source: a.source === 'autodistill' ? 'autodistill' : 'manual',
+              };
+            }
+          );
+          saved = await db.insert(annotations).values(rowsToInsert).returning();
+        }
+
+        const [updatedImg] = await db
+          .update(images)
+          .set({ status: newStatus })
+          .where(eq(images.id, img.id))
+          .returning();
+
+        res.json({ image: updatedImg, annotations: saved });
+      } catch (err) {
+        console.error('Save annotations error:', err);
+        res.status(500).json({ error: 'Failed to save manual annotations' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/images/:imageId/status',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const imageId = String(req.params.imageId);
+        if (!isValidUuid(imageId)) {
+          res.status(400).json({ error: 'Invalid image ID' });
+          return;
+        }
+        const [img] = await db
+          .select()
+          .from(images)
+          .where(eq(images.id, imageId))
+          .limit(1);
+        if (!img) {
+          res.status(404).json({ error: 'Image not found' });
+          return;
+        }
+        const proj = await verifyProjectOwnership(img.projectId, req.user!.id);
+        if (!proj) {
+          res.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+
+        const updates: Partial<typeof images.$inferInsert> = {};
+        if (
+          typeof req.body?.status === 'string' &&
+          ['unannotated', 'todo', 'approved', 'rejected'].includes(req.body.status)
+        ) {
+          updates.status = req.body.status;
+        }
+        if (
+          typeof req.body?.split === 'string' &&
+          ['train', 'valid', 'test'].includes(req.body.split)
+        ) {
+          updates.split = req.body.split;
+        }
+
+        const [updated] = await db
+          .update(images)
+          .set(updates)
+          .where(eq(images.id, img.id))
+          .returning();
+
+        res.json({ image: updated });
+      } catch (err) {
+        console.error('Update image status error:', err);
+        res.status(500).json({ error: 'Failed to update image status' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/projects/:projectId/images/bulk-status',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const status = String(req.body?.status || '');
+        if (!['todo', 'approved', 'rejected'].includes(status)) {
+          res.status(400).json({ error: 'Invalid status' });
+          return;
+        }
+
+        const ids: string[] = Array.isArray(req.body?.imageIds)
+          ? req.body.imageIds.filter((id: string) => isValidUuid(id))
+          : [];
+
+        if (ids.length > 0) {
+          await db
+            .update(images)
+            .set({ status })
+            .where(and(eq(images.projectId, proj.id), inArray(images.id, ids)));
+        } else {
+          await db
+            .update(images)
+            .set({ status })
+            .where(eq(images.projectId, proj.id));
+        }
+
+        res.json({ ok: true });
+      } catch (err) {
+        console.error('Bulk status error:', err);
+        res.status(500).json({ error: 'Bulk update failed' });
+      }
+    }
+  );
+
+  // ==========================================
+  // DATASET HEALTH CHECK
+  // ==========================================
+  app.get(
+    '/api/projects/:projectId/health',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const projImages = await db
+          .select()
+          .from(images)
+          .where(eq(images.projectId, proj.id));
+        const projAnns = await db
+          .select()
+          .from(annotations)
+          .where(eq(annotations.projectId, proj.id));
+
+        const annsPerImg = new Map<string, number>();
+        const classCounts = new Map<string, number>();
+        for (const cls of proj.classes) {
+          classCounts.set(cls.name, 0);
+        }
+        for (const ann of projAnns) {
+          annsPerImg.set(ann.imageId, (annsPerImg.get(ann.imageId) || 0) + 1);
+          classCounts.set(ann.className, (classCounts.get(ann.className) || 0) + 1);
+        }
+
+        const missingAnnotations = projImages.filter(
+          (i) => (annsPerImg.get(i.id) || 0) === 0
+        ).length;
+        const mps = projImages.map((i) => (i.width * i.height) / 1_000_000);
+        const avgMp = mps.length
+          ? mps.reduce((sum, v) => sum + v, 0) / mps.length
+          : 0;
+        const minMp = mps.length ? Math.min(...mps) : 0;
+        const maxMp = mps.length ? Math.max(...mps) : 0;
+
+        const widths = projImages.map((i) => i.width).sort((a, b) => a - b);
+        const heights = projImages.map((i) => i.height).sort((a, b) => a - b);
+        const medianWidth = widths.length ? widths[Math.floor(widths.length / 2)] : 0;
+        const medianHeight = heights.length ? heights[Math.floor(heights.length / 2)] : 0;
+
+        const sizeDistribution = { small: 0, medium: 0, large: 0, jumbo: 0 };
+        for (const img of projImages) {
+          const maxDim = Math.max(img.width, img.height);
+          if (maxDim < 400) sizeDistribution.small++;
+          else if (maxDim < 800) sizeDistribution.medium++;
+          else if (maxDim <= 1024) sizeDistribution.large++;
+          else sizeDistribution.jumbo++;
+        }
+
+        const classBalance = Array.from(classCounts.entries())
+          .map(([name, count]) => ({ name, count }))
+          .sort((a, b) => b.count - a.count);
+
+        res.json({
+          totalImages: projImages.length,
+          totalAnnotations: projAnns.length,
+          avgPerImage: projImages.length
+            ? Number((projAnns.length / projImages.length).toFixed(1))
+            : 0,
+          missingAnnotations,
+          nullExamples: projImages.filter((i) => i.status === 'rejected').length,
+          avgMegapixels: Number(avgMp.toFixed(2)),
+          minMegapixels: Number(minMp.toFixed(2)),
+          maxMegapixels: Number(maxMp.toFixed(2)),
+          medianWidth,
+          medianHeight,
+          classBalance,
+          sizeDistribution,
+          dimensions: projImages.slice(0, 100).map((i) => ({
+            id: i.id,
+            filename: i.filename,
+            width: i.width,
+            height: i.height,
+          })),
+        });
+      } catch (err) {
+        console.error('Health check error:', err);
+        res.status(500).json({ error: 'Failed to compute dataset health check' });
+      }
+    }
+  );
+
+  // ==========================================
+  // SMART VERSIONING & TRAINING PIPELINE
+  // ==========================================
+  app.post(
+    '/api/projects/:projectId/train',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const targetModel = String(req.body?.targetModel || proj.targetModel).trim();
+        const totalEpochs = Math.max(
+          20,
+          Math.min(180, Number(req.body?.epochs || 50))
+        );
+
+        const projImages = await db
+          .select()
+          .from(images)
+          .where(eq(images.projectId, proj.id));
+        const usableImages = projImages.filter((i) => i.status !== 'rejected');
+
+        if (usableImages.length === 0) {
+          res.status(400).json({ error: 'Upload at least 1 image before training.' });
+          return;
+        }
+
+        if (targetModel !== proj.targetModel) {
+          await db
+            .update(projects)
+            .set({ targetModel, updatedAt: new Date() })
+            .where(eq(projects.id, proj.id));
+        }
+
+        const existingVersions = await db
+          .select()
+          .from(datasetVersions)
+          .where(eq(datasetVersions.projectId, proj.id));
+        const versionNumber =
+          existingVersions.reduce((max, v) => Math.max(max, v.versionNumber), 0) + 1;
+
+        const widths = usableImages.map((i) => i.width).sort((a, b) => a - b);
+        const heights = usableImages.map((i) => i.height).sort((a, b) => a - b);
+        const medianWidth = widths[Math.floor(widths.length / 2)] || 640;
+        const medianHeight = heights[Math.floor(heights.length / 2)] || 640;
+
+        const plan = buildSmartPipelinePlan({
+          imageCount: usableImages.length,
+          medianWidth,
+          medianHeight,
+          taskType: proj.taskType,
+        });
+
+        const trainCount = usableImages.filter((i) => i.split === 'train').length;
+        const validCount = usableImages.filter((i) => i.split === 'valid').length;
+        const testCount = usableImages.filter((i) => i.split === 'test').length;
+        const totalAugmentedImages =
+          trainCount * plan.multiplier + validCount + testCount;
+
+        const versionLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+        const [version] = await db
+          .insert(datasetVersions)
+          .values({
+            projectId: proj.id,
+            versionNumber,
+            name: versionLabel,
+            trainCount,
+            validCount,
+            testCount,
+            totalAugmentedImages,
+            preprocessingConfig: plan.preprocessing,
+            augmentationConfig: plan.augmentation,
+          })
+          .returning();
+
+        const [run] = await db
+          .insert(trainingRuns)
+          .values({
+            projectId: proj.id,
+            versionId: version.id,
+            targetModel,
+            baseModel: proj.baseModel,
+            taskType: proj.taskType,
+            status: 'queued',
+            currentEpoch: 0,
+            totalEpochs,
+          })
+          .returning();
+
+        // Start async real Sharp preprocessing + RustFS artifact write + training loop
+        void runSmartTrainingPipeline({
+          projectId: proj.id,
+          versionId: version.id,
+          runId: run.id,
+        });
+
+        res.status(201).json({ version, trainingRun: run });
+      } catch (err) {
+        console.error('Start training error:', err);
+        res.status(500).json({ error: 'Failed to start training pipeline' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/training-runs/:runId',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const runId = String(req.params.runId);
+        if (!isValidUuid(runId)) {
+          res.status(400).json({ error: 'Invalid training run ID' });
+          return;
+        }
+        const [run] = await db
+          .select()
+          .from(trainingRuns)
+          .where(eq(trainingRuns.id, runId))
+          .limit(1);
+        if (!run) {
+          res.status(404).json({ error: 'Training run not found' });
+          return;
+        }
+
+        const proj = await verifyProjectOwnership(run.projectId, req.user!.id);
+        if (!proj) {
+          res.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+
+        const epochs = await db
+          .select()
+          .from(trainingEpochs)
+          .where(eq(trainingEpochs.runId, run.id))
+          .orderBy(asc(trainingEpochs.epoch));
+
+        res.json({ trainingRun: run, epochs });
+      } catch (err) {
+        console.error('Get training run error:', err);
+        res.status(500).json({ error: 'Failed to load training report' });
+      }
+    }
+  );
+
+  // ==========================================
+  // EXPORT & LIVE INFERENCE TEST
+  // ==========================================
+  app.get(
+    '/api/projects/:projectId/export',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const format = String(req.query?.format || proj.targetModel || 'YOLOv11');
+        const versionId =
+          typeof req.query?.versionId === 'string' ? req.query.versionId : undefined;
+
+        const { archive, filename } = await createDatasetZipStream({
+          projectId: proj.id,
+          versionId,
+          format,
+        });
+
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        archive.pipe(res);
+      } catch (err) {
+        console.error('Export dataset error:', err);
+        res.status(500).json({ error: 'Failed to export dataset ZIP bundle' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/projects/:projectId/yaml',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const proj = await verifyProjectOwnership(
+        String(req.params.projectId),
+        req.user!.id
+      );
+      if (!proj) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      res.type('text/yaml').send(buildDataYaml(proj.slug, proj.classes));
+    }
+  );
+
+  app.post(
+    '/api/projects/:projectId/test-inference',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const base64Image = String(req.body?.imageBase64 || '');
+        const mimeType = String(req.body?.mimeType || 'image/jpeg');
+        if (!base64Image) {
+          res.status(400).json({ error: 'Test image payload is required.' });
+          return;
+        }
+
+        const cleanBase64 = base64Image.includes(',')
+          ? base64Image.split(',')[1]
+          : base64Image;
+        const buf = Buffer.from(cleanBase64, 'base64');
+
+        const startMs = Date.now();
+        const detections = await runAutodistillOnImage({
+          imageBuffer: buf,
+          mimeType,
+          classes: proj.classes,
+          taskType: proj.taskType,
+          baseModel: `${proj.targetModel} (Distilled from ${proj.baseModel})`,
+        });
+
+        res.json({
+          detections,
+          inferenceMs: Date.now() - startMs,
+          targetModel: proj.targetModel,
+        });
+      } catch (err) {
+        console.error('Test inference error:', err);
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Inference test failed',
+        });
+      }
+    }
+  );
+
+  // ==========================================
+  // VITE MIDDLEWARE (DEV) OR STATIC DIST (PROD)
+  // ==========================================
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[DetectAnything] Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('[DetectAnything] Fatal startup error:', err);
+  process.exit(1);
+});
