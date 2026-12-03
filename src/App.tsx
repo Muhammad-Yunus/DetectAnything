@@ -612,6 +612,7 @@ export default function App() {
                     setActiveTab('export');
                   }}
                   onGoToTrain={() => setActiveTab('versions')}
+                  onRunFinished={() => refreshWorkspace(workspace.project.id)}
                 />
               )}
 

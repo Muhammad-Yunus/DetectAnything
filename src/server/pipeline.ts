@@ -230,6 +230,15 @@ async function runRealYoloTraining(params: {
           boxLoss?: number;
           classLoss?: number;
           objectLoss?: number;
+          epochs?: Array<{
+            epoch: number;
+            map50: number;
+            precision: number;
+            recall: number;
+            boxLoss: number;
+            classLoss: number;
+            objectLoss: number;
+          }>;
           bestWeightsPath?: string;
         };
 
@@ -269,6 +278,52 @@ async function runRealYoloTraining(params: {
             })
             .catch((err) => {
               console.warn('[Pipeline] Epoch DB write warning:', err);
+            });
+        } else if (ev.event === 'epochs_summary' && Array.isArray(ev.epochs) && ev.epochs.length > 0) {
+          const summaryRows = ev.epochs;
+          dbWriteChain = dbWriteChain
+            .then(async () => {
+              // Replace with authoritative Ultralytics results.csv rows if any epoch was missing or had empty metrics
+              const existing = await db
+                .select()
+                .from(trainingEpochs)
+                .where(eq(trainingEpochs.runId, runId));
+              const hasRealData = existing.some(
+                (r) => r.map50 > 0 || r.boxLoss > 0 || r.classLoss > 0
+              );
+              if (existing.length < summaryRows.length || !hasRealData) {
+                await db.delete(trainingEpochs).where(eq(trainingEpochs.runId, runId));
+                for (const row of summaryRows) {
+                  await db.insert(trainingEpochs).values({
+                    runId,
+                    epoch: Number(row.epoch),
+                    map50: Number(row.map50 ?? 0),
+                    precision: Number(row.precision ?? 0),
+                    recall: Number(row.recall ?? 0),
+                    boxLoss: Number(row.boxLoss ?? 0),
+                    classLoss: Number(row.classLoss ?? 0),
+                    objectLoss: Number(row.objectLoss ?? 0),
+                  });
+                }
+              }
+              const last = summaryRows[summaryRows.length - 1];
+              if (last) {
+                await db
+                  .update(trainingRuns)
+                  .set({
+                    currentEpoch: Number(last.epoch),
+                    map50: Number(last.map50 ?? 0),
+                    precision: Number(last.precision ?? 0),
+                    recall: Number(last.recall ?? 0),
+                    boxLoss: Number(last.boxLoss ?? 0),
+                    classLoss: Number(last.classLoss ?? 0),
+                    objectLoss: Number(last.objectLoss ?? 0),
+                  })
+                  .where(eq(trainingRuns.id, runId));
+              }
+            })
+            .catch((err) => {
+              console.warn('[Pipeline] Summary epochs DB sync warning:', err);
             });
         } else if (ev.event === 'done' && ev.bestWeightsPath) {
           bestWeightsPath = ev.bestWeightsPath;
@@ -539,11 +594,24 @@ export async function runSmartTrainingPipeline(params: {
         weightsKey = storedPt.key;
       }
 
+      const syncedEpochs = await db
+        .select()
+        .from(trainingEpochs)
+        .where(eq(trainingEpochs.runId, runId))
+        .orderBy(asc(trainingEpochs.epoch));
+      const finalEpoch = syncedEpochs[syncedEpochs.length - 1];
+
       await db
         .update(trainingRuns)
         .set({
           status: 'completed',
-          currentEpoch: totalEpochs,
+          currentEpoch: finalEpoch?.epoch || totalEpochs,
+          map50: finalEpoch?.map50 ?? run.map50,
+          precision: finalEpoch?.precision ?? run.precision,
+          recall: finalEpoch?.recall ?? run.recall,
+          boxLoss: finalEpoch?.boxLoss ?? run.boxLoss,
+          classLoss: finalEpoch?.classLoss ?? run.classLoss,
+          objectLoss: finalEpoch?.objectLoss ?? run.objectLoss,
           weightsKey,
           completedAt: new Date(),
         })

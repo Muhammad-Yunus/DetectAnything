@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, Loader2, Download } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { CheckCircle2, XCircle, Loader2, Download } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type {
   Project,
@@ -18,6 +18,7 @@ interface TrainingReportViewProps {
   onSelectRun: (runId: string) => void;
   onExportVersion: (versionId: string) => void;
   onGoToTrain: () => void;
+  onRunFinished?: () => Promise<void> | void;
 }
 
 function MetricLineChart({
@@ -26,6 +27,7 @@ function MetricLineChart({
   data,
   minY,
   maxY,
+  bounded01 = false,
   height = 220,
 }: {
   title: string;
@@ -33,6 +35,7 @@ function MetricLineChart({
   data: Array<{ x: number; y: number }>;
   minY: number;
   maxY: number;
+  bounded01?: boolean;
   height?: number;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -44,25 +47,46 @@ function MetricLineChart({
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
 
-  const maxEpoch = Math.max(1, ...(data.map((d) => d.x)));
-  const spanY = Math.max(0.01, maxY - minY);
+  let effMinY = minY;
+  let effMaxY = maxY;
+  if (data.length > 0) {
+    const rawMin = Math.min(...data.map((d) => d.y));
+    const rawMax = Math.max(...data.map((d) => d.y));
+    if (bounded01) {
+      effMinY = rawMin < 0.55 ? 0 : Math.max(0, Math.floor(rawMin * 10) / 10 - 0.05);
+      effMaxY = 1.0;
+    } else {
+      const span = Math.max(0.05, rawMax - rawMin);
+      const pad = Math.max(0.04, span * 0.15);
+      effMinY = Math.max(0, Math.floor((rawMin - pad) * 20) / 20);
+      effMaxY = Math.max(effMinY + 0.1, Math.ceil((rawMax + pad) * 20) / 20);
+    }
+  }
+
+  const maxEpoch = Math.max(1, ...data.map((d) => d.x));
+  const spanY = Math.max(0.01, effMaxY - effMinY);
 
   const points = data.map((d) => {
     const px = padL + (d.x / maxEpoch) * plotW;
-    const clampedY = Math.max(minY, Math.min(maxY, d.y));
-    const py = padT + (1 - (clampedY - minY) / spanY) * plotH;
+    const clampedY = Math.max(effMinY, Math.min(effMaxY, d.y));
+    const py = padT + (1 - (clampedY - effMinY) / spanY) * plotH;
     return { px, py, ...d };
   });
 
   const pathD =
-    points.length > 0
+    points.length > 1
       ? points
           .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.px.toFixed(1)} ${p.py.toFixed(1)}`)
           .join(' ')
       : '';
 
   const yTicks = 5;
-  const xTicks = 5;
+  const xTickValues =
+    data.length === 0
+      ? []
+      : maxEpoch <= 5
+      ? Array.from({ length: maxEpoch + 1 }, (_, i) => i)
+      : Array.from({ length: 6 }, (_, i) => Math.round((maxEpoch * i) / 5));
 
   return (
     <div className="rounded-lg border border-slate-200 bg-white p-4">
@@ -83,7 +107,7 @@ function MetricLineChart({
       >
         {/* Horizontal Gridlines */}
         {Array.from({ length: yTicks + 1 }).map((_, idx) => {
-          const val = minY + (spanY * idx) / yTicks;
+          const val = effMinY + (spanY * idx) / yTicks;
           const yPos = padT + (1 - idx / yTicks) * plotH;
           return (
             <g key={idx}>
@@ -108,11 +132,10 @@ function MetricLineChart({
         })}
 
         {/* Vertical Gridlines & Epoch Labels */}
-        {Array.from({ length: xTicks + 1 }).map((_, idx) => {
-          const ep = Math.round((maxEpoch * idx) / xTicks);
-          const xPos = padL + (idx / xTicks) * plotW;
+        {xTickValues.map((ep, idx) => {
+          const xPos = padL + (ep / maxEpoch) * plotW;
           return (
-            <g key={idx}>
+            <g key={`${ep}-${idx}`}>
               <line
                 x1={xPos}
                 y1={padT}
@@ -133,6 +156,17 @@ function MetricLineChart({
           );
         })}
 
+        {data.length === 0 && (
+          <text
+            x={padL + plotW / 2}
+            y={padT + plotH / 2 + 4}
+            textAnchor="middle"
+            className="fill-slate-400 text-[11px]"
+          >
+            No epoch metrics recorded for this run yet
+          </text>
+        )}
+
         {/* Data Curve */}
         {pathD && (
           <path
@@ -151,8 +185,14 @@ function MetricLineChart({
             key={idx}
             cx={p.px}
             cy={p.py}
-            r={hoverIdx === idx ? 4.5 : 2}
-            fill={hoverIdx === idx ? '#6927FF' : 'transparent'}
+            r={hoverIdx === idx ? 4.5 : points.length <= 12 ? 3.2 : 2}
+            fill={
+              hoverIdx === idx
+                ? '#6927FF'
+                : points.length <= 12
+                ? '#4C1D95'
+                : 'transparent'
+            }
             onMouseEnter={() => setHoverIdx(idx)}
             className="cursor-crosshair"
           />
@@ -165,12 +205,7 @@ function MetricLineChart({
               Math.max(padL, points[hoverIdx].px - 45)
             )}, ${Math.max(4, points[hoverIdx].py - 32)})`}
           >
-            <rect
-              width="92"
-              height="24"
-              rx="4"
-              fill="#130F26"
-            />
+            <rect width="92" height="24" rx="4" fill="#130F26" />
             <text
               x="46"
               y="15"
@@ -198,20 +233,24 @@ export function TrainingReportView({
   onSelectRun,
   onExportVersion,
   onGoToTrain,
+  onRunFinished,
 }: TrainingReportViewProps) {
   const activeRunId = selectedRunId || trainingRuns[0]?.id || null;
   const [runDetail, setRunDetail] = useState<TrainingRun | null>(null);
   const [epochs, setEpochs] = useState<TrainingEpoch[]>([]);
   const [loading, setLoading] = useState(false);
+  const finishedNotifiedRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!activeRunId) return;
     let timer: number | undefined;
     let cancelled = false;
+    setRunDetail(null);
+    setEpochs([]);
 
     async function fetchRun() {
       try {
-        if (!runDetail) setLoading(true);
+        setLoading((prev) => (epochs.length === 0 ? true : prev));
         const res = await apiFetch<{
           trainingRun: TrainingRun;
           epochs: TrainingEpoch[];
@@ -221,11 +260,14 @@ export function TrainingReportView({
         setEpochs(res.epochs);
         setLoading(false);
 
-        if (
-          res.trainingRun.status !== 'completed' &&
-          res.trainingRun.status !== 'failed'
-        ) {
+        const isTerminal =
+          res.trainingRun.status === 'completed' ||
+          res.trainingRun.status === 'failed';
+        if (!isTerminal) {
           timer = window.setTimeout(fetchRun, 750);
+        } else if (finishedNotifiedRef.current !== res.trainingRun.id) {
+          finishedNotifiedRef.current = res.trainingRun.id;
+          void onRunFinished?.();
         }
       } catch {
         if (!cancelled) setLoading(false);
@@ -259,30 +301,37 @@ export function TrainingReportView({
     );
   }
 
-  const activeRun = runDetail || trainingRuns.find((r) => r.id === activeRunId) || trainingRuns[0];
+  const activeRun =
+    (runDetail && runDetail.id === activeRunId ? runDetail : null) ||
+    trainingRuns.find((r) => r.id === activeRunId) ||
+    trainingRuns[0];
   const activeVersion = versions.find((v) => v.id === activeRun.versionId);
 
   const mapData = epochs.map((e) => ({ x: e.epoch, y: e.map50 }));
   const boxLossData = epochs.map((e) => ({ x: e.epoch, y: e.boxLoss }));
   const classLossData = epochs.map((e) => ({ x: e.epoch, y: e.classLoss }));
   const objLossData = epochs.map((e) => ({ x: e.epoch, y: e.objectLoss }));
+  const thirdLossLabel =
+    activeRun.taskType === 'instance-segmentation' ? 'Seg Loss' : 'DFL / Obj Loss';
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      {/* Left VERSIONS Column matching IMG_05c66794 */}
+      {/* Left VERSIONS Column */}
       <div className="lg:col-span-3 rounded-xl border border-slate-200 bg-white overflow-hidden">
-        <div className="bg-[#130F26] text-white px-4 py-2.5 text-xs font-semibold tracking-wide">
+        <div className="bg-[#130F26] text-white px-4 py-2.5 text-xs font-semibold">
           VERSIONS
         </div>
         <div className="divide-y divide-slate-100">
           {trainingRuns.map((run) => {
-            const ver = versions.find((v) => v.id === run.versionId);
-            const isSelected = run.id === activeRun.id;
+            const displayRun =
+              runDetail && runDetail.id === run.id ? runDetail : run;
+            const ver = versions.find((v) => v.id === displayRun.versionId);
+            const isSelected = displayRun.id === activeRun.id;
             return (
               <button
-                key={run.id}
+                key={displayRun.id}
                 type="button"
-                onClick={() => onSelectRun(run.id)}
+                onClick={() => onSelectRun(displayRun.id)}
                 className={`w-full text-left p-3.5 transition-colors flex items-center justify-between gap-2 cursor-pointer ${
                   isSelected
                     ? 'bg-[#F5F3FF] ring-1 ring-inset ring-[#6927FF]'
@@ -291,14 +340,19 @@ export function TrainingReportView({
               >
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-slate-900 truncate font-mono">
-                    {new Date(run.startedAt).toISOString().slice(0, 16).replace('T', ' ')}
+                    {new Date(displayRun.startedAt)
+                      .toISOString()
+                      .slice(0, 16)
+                      .replace('T', ' ')}
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                    v{ver?.versionNumber || 1} · {run.targetModel}
+                    v{ver?.versionNumber || 1} · {displayRun.targetModel}
                   </div>
                 </div>
-                {run.status === 'completed' ? (
+                {displayRun.status === 'completed' ? (
                   <CheckCircle2 className="w-4 h-4 text-[#0EA5A4] shrink-0" />
+                ) : displayRun.status === 'failed' ? (
+                  <XCircle className="w-4 h-4 text-red-500 shrink-0" />
                 ) : (
                   <Loader2 className="w-4 h-4 text-[#6927FF] animate-spin shrink-0" />
                 )}
@@ -308,7 +362,7 @@ export function TrainingReportView({
         </div>
       </div>
 
-      {/* Main Report Card matching IMG_05c66794 */}
+      {/* Main Report Card */}
       <div className="lg:col-span-9 space-y-5">
         <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-6">
           {/* Header Row with mAP / Precision / Recall bars */}
@@ -356,7 +410,7 @@ export function TrainingReportView({
               </div>
             </div>
 
-            {/* 3 KPI Blocks with Vertical Colored Bars matching IMG_05c66794 */}
+            {/* 3 KPI Blocks with Vertical Colored Bars */}
             <div className="flex items-center gap-6 sm:gap-8 flex-wrap">
               <div className="flex items-center gap-2.5">
                 <span className="w-1.5 h-10 rounded-full bg-[#6927FF]" />
@@ -414,38 +468,39 @@ export function TrainingReportView({
             <>
               {/* Large mAP Chart */}
               <MetricLineChart
-                title="mAP"
-                legendLabel="mAP"
+                title="mAP@50"
+                legendLabel="mAP@50"
                 data={mapData}
-                minY={0.6}
+                minY={0.0}
                 maxY={1.0}
+                bounded01
                 height={250}
               />
 
-              {/* 3 Loss Charts matching IMG_05c66794 */}
+              {/* 3 Loss Charts */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <MetricLineChart
                   title="Box Loss"
                   legendLabel="Box Loss"
                   data={boxLossData}
-                  minY={0.4}
-                  maxY={0.75}
+                  minY={0.0}
+                  maxY={2.0}
                   height={180}
                 />
                 <MetricLineChart
                   title="Class Loss"
                   legendLabel="Class Loss"
                   data={classLossData}
-                  minY={0.1}
-                  maxY={1.8}
+                  minY={0.0}
+                  maxY={2.5}
                   height={180}
                 />
                 <MetricLineChart
-                  title="Object Loss"
-                  legendLabel="Object Loss"
+                  title={thirdLossLabel}
+                  legendLabel={thirdLossLabel}
                   data={objLossData}
-                  minY={0.85}
-                  maxY={1.2}
+                  minY={0.0}
+                  maxY={2.0}
                   height={180}
                 />
               </div>
@@ -465,7 +520,11 @@ export function TrainingReportView({
               <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
                 <tr>
                   <th className="py-2.5 px-5 font-semibold">Class</th>
-                  <th className="py-2.5 px-4 font-semibold">SAM Prompt</th>
+                  <th className="py-2.5 px-4 font-semibold">
+                    {project.taskType === 'instance-segmentation'
+                      ? 'SAM Prompt'
+                      : 'Vision Prompt'}
+                  </th>
                   <th className="py-2.5 px-4 font-semibold text-right">Labels</th>
                   <th className="py-2.5 px-5 font-semibold text-right">Est. mAP@50</th>
                 </tr>

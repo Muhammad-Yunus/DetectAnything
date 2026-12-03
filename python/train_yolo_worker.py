@@ -1,13 +1,18 @@
 import argparse
 import contextlib
+import csv
 import json
 import os
 import platform
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import torch
+
+# Preserve original stdout so contextlib.redirect_stdout(sys.stderr)
+# during Ultralytics model.train() never swallows our JSON event stream.
+REAL_STDOUT = sys.stdout
 
 
 def resolve_yolo_weights(target_model: str, task_type: str) -> str:
@@ -56,7 +61,8 @@ def pick_device_and_batch() -> tuple[Any, int, bool]:
 
 
 def emit(payload: Dict[str, Any]) -> None:
-    print(json.dumps(payload), flush=True)
+    REAL_STDOUT.write(json.dumps(payload) + "\n")
+    REAL_STDOUT.flush()
 
 
 def safe_float(val: Any, default: float = 0.0) -> float:
@@ -67,6 +73,71 @@ def safe_float(val: Any, default: float = 0.0) -> float:
         return round(f, 4)
     except Exception:
         return default
+
+
+def pick_metric(metrics: Dict[str, Any], keys: List[str]) -> float:
+    for key in keys:
+        if key in metrics and metrics[key] is not None and str(metrics[key]).strip() != "":
+            return safe_float(metrics[key])
+    return 0.0
+
+
+def extract_epoch_metrics(metrics: Dict[str, Any], is_seg: bool) -> tuple[float, float, float]:
+    if is_seg:
+        map_keys = ["metrics/mAP50(M)", "metrics/mAP50(B)", "metrics/mAP50"]
+        prec_keys = ["metrics/precision(M)", "metrics/precision(B)", "metrics/precision"]
+        rec_keys = ["metrics/recall(M)", "metrics/recall(B)", "metrics/recall"]
+    else:
+        map_keys = ["metrics/mAP50(B)", "metrics/mAP50(M)", "metrics/mAP50"]
+        prec_keys = ["metrics/precision(B)", "metrics/precision(M)", "metrics/precision"]
+        rec_keys = ["metrics/recall(B)", "metrics/recall(M)", "metrics/recall"]
+    return (
+        pick_metric(metrics, map_keys),
+        pick_metric(metrics, prec_keys),
+        pick_metric(metrics, rec_keys),
+    )
+
+
+def parse_results_csv(csv_path: Path, is_seg: bool) -> List[Dict[str, Any]]:
+    if not csv_path.exists():
+        return []
+    rows: List[Dict[str, Any]] = []
+    try:
+        with csv_path.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            for idx, raw_row in enumerate(reader, start=1):
+                clean_row = {
+                    (k or "").strip(): (v or "").strip()
+                    for k, v in raw_row.items()
+                    if k is not None
+                }
+                ep_val = int(safe_float(clean_row.get("epoch"), float(idx)))
+                if ep_val <= 0:
+                    ep_val = idx
+
+                map50, precision, recall = extract_epoch_metrics(clean_row, is_seg)
+                box_loss = pick_metric(clean_row, ["train/box_loss", "val/box_loss"])
+                cls_loss = pick_metric(clean_row, ["train/cls_loss", "val/cls_loss"])
+                obj_loss = pick_metric(
+                    clean_row,
+                    ["train/seg_loss", "train/dfl_loss", "val/seg_loss", "val/dfl_loss"]
+                    if is_seg
+                    else ["train/dfl_loss", "val/dfl_loss", "train/obj_loss"],
+                )
+                rows.append(
+                    {
+                        "epoch": ep_val,
+                        "map50": map50,
+                        "precision": precision,
+                        "recall": recall,
+                        "boxLoss": box_loss,
+                        "classLoss": cls_loss,
+                        "objectLoss": obj_loss,
+                    }
+                )
+    except Exception as exc:
+        sys.stderr.write(f"[train_yolo_worker] results.csv parse warning: {exc}\n")
+    return rows
 
 
 def main() -> None:
@@ -81,6 +152,7 @@ def main() -> None:
 
     from ultralytics import YOLO  # type: ignore
 
+    is_seg = args.task == "instance-segmentation"
     weights_name = resolve_yolo_weights(args.model, args.task)
     device, batch, use_amp = pick_device_and_batch()
     workers = 0 if platform.system() == "Windows" else 2
@@ -101,40 +173,41 @@ def main() -> None:
     def on_fit_epoch_end(trainer: Any) -> None:
         epoch_num = int(getattr(trainer, "epoch", 0)) + 1
         metrics = getattr(trainer, "metrics", None) or {}
-        loss_items = getattr(trainer, "tloss", None)
+        if not metrics and getattr(trainer, "validator", None) is not None:
+            metrics = getattr(getattr(trainer.validator, "metrics", None), "results_dict", None) or {}
 
-        # Ultralytics exposes both B (box) and M (mask) keys depending on task
-        map50 = safe_float(
-            metrics.get("metrics/mAP50(B)")
-            or metrics.get("metrics/mAP50(M)")
-            or metrics.get("metrics/mAP50")
-            or 0.0
-        )
-        precision = safe_float(
-            metrics.get("metrics/precision(B)")
-            or metrics.get("metrics/precision(M)")
-            or metrics.get("metrics/precision")
-            or 0.0
-        )
-        recall = safe_float(
-            metrics.get("metrics/recall(B)")
-            or metrics.get("metrics/recall(M)")
-            or metrics.get("metrics/recall")
-            or 0.0
-        )
+        map50, precision, recall = extract_epoch_metrics(metrics, is_seg)
 
         box_loss = 0.0
         cls_loss = 0.0
         obj_loss = 0.0
+        loss_items = getattr(trainer, "tloss", None)
         if loss_items is not None:
             try:
-                vals = loss_items.tolist() if hasattr(loss_items, "tolist") else list(loss_items)
-                if len(vals) >= 1:
-                    box_loss = safe_float(vals[0])
-                if len(vals) >= 2:
-                    cls_loss = safe_float(vals[-1] if len(vals) == 3 else vals[1])
-                if len(vals) >= 3:
-                    obj_loss = safe_float(vals[1] if len(vals) == 3 else vals[-1])
+                if hasattr(trainer, "label_loss_items"):
+                    labeled = trainer.label_loss_items(loss_items, prefix="train") or {}
+                    box_loss = pick_metric(labeled, ["train/box_loss"])
+                    cls_loss = pick_metric(labeled, ["train/cls_loss"])
+                    obj_loss = pick_metric(
+                        labeled,
+                        ["train/seg_loss", "train/dfl_loss"]
+                        if is_seg
+                        else ["train/dfl_loss", "train/obj_loss"],
+                    )
+                else:
+                    vals = loss_items.tolist() if hasattr(loss_items, "tolist") else list(loss_items)
+                    if len(vals) >= 4:
+                        # Segmentation: [box, seg, cls, dfl]
+                        box_loss = safe_float(vals[0])
+                        obj_loss = safe_float(vals[1])
+                        cls_loss = safe_float(vals[2])
+                    elif len(vals) == 3:
+                        # Detection: [box, cls, dfl]
+                        box_loss = safe_float(vals[0])
+                        cls_loss = safe_float(vals[1])
+                        obj_loss = safe_float(vals[2])
+                    elif len(vals) >= 1:
+                        box_loss = safe_float(vals[0])
             except Exception:
                 pass
 
@@ -169,7 +242,17 @@ def main() -> None:
             plots=False,
         )
 
-    weights_dir = Path(args.project) / args.name / "weights"
+    exp_dir = Path(args.project) / args.name
+    csv_epochs = parse_results_csv(exp_dir / "results.csv", is_seg)
+    if csv_epochs:
+        emit(
+            {
+                "event": "epochs_summary",
+                "epochs": csv_epochs,
+            }
+        )
+
+    weights_dir = exp_dir / "weights"
     best_path = weights_dir / "best.pt"
     last_path = weights_dir / "last.pt"
     final_weights = best_path if best_path.exists() else last_path
