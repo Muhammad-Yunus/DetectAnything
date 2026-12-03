@@ -91,7 +91,10 @@ export function ProjectOverview({
     },
     {
       num: '02',
-      title: 'SAM Autodistill & Edit',
+      title:
+        project.taskType === 'object-detection'
+          ? 'Grounding DINO & Edit'
+          : 'SAM Autodistill & Edit',
       desc: `${annotatedImages}/${images.length} labeled · ${annotations.length} annotations`,
       done: annotatedImages > 0,
       action: 'Open Annotate',
@@ -154,7 +157,9 @@ export function ProjectOverview({
             {images.length === 0
               ? 'Upload First Images'
               : annotatedImages === 0
-              ? 'Run SAM Autodistill'
+              ? project.taskType === 'object-detection'
+                ? 'Run Grounding DINO'
+                : 'Run SAM Autodistill'
               : 'Train Target YOLO'}
           </span>
           <ArrowRight className="w-4 h-4" />

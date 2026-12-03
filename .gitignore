@@ -8,3 +8,5 @@ coverage/
 !.env.example
 .rustfs-local/
 .model-cache/
+.runtime-config.json
+

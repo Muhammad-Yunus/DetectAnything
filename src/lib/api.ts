@@ -17,6 +17,63 @@ export function buildAuthHeaders(extra?: HeadersInit): Headers {
   return headers;
 }
 
+async function parseResponseSafely<T>(res: Response, url: string): Promise<T> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<html') ||
+    trimmed.startsWith('<HTML');
+
+  if (!res.ok) {
+    if (!looksLikeHtml && trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed) as { error?: string; message?: string };
+        if (parsed?.error) throw new Error(parsed.error);
+        if (parsed?.message) throw new Error(parsed.message);
+      } catch (e) {
+        if (e instanceof Error && e.message && !e.message.includes('JSON')) {
+          throw e;
+        }
+      }
+    }
+
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new Error(
+        `Server/proxy timed out or is restarting (${res.status}). Try reducing batch size or retry in a moment.`
+      );
+    }
+
+    if (looksLikeHtml) {
+      throw new Error(
+        `Unexpected HTML response (${res.status}) from ${url}. Check that the backend server is running.`
+      );
+    }
+
+    throw new Error(trimmed.slice(0, 220) || `Request failed (${res.status})`);
+  }
+
+  if (looksLikeHtml) {
+    throw new Error(
+      `Gateway returned an HTML page instead of JSON for ${url}. The request may have timed out at the proxy.`
+    );
+  }
+
+  if (!trimmed) {
+    return {} as T;
+  }
+
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new Error(
+      `Invalid JSON response from ${url}: ${trimmed.slice(0, 140)}`
+    );
+  }
+}
+
 export async function apiFetch<T>(
   url: string,
   options: RequestInit = {}
@@ -30,24 +87,37 @@ export async function apiFetch<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  const maxAttempts =
+    !options.method || options.method.toUpperCase() === 'GET' ? 2 : 1;
+  let lastError: Error | null = null;
 
-  if (!res.ok) {
-    let message = `Request failed (${res.status})`;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const data = await res.json();
-      if (data?.error) message = data.error;
-    } catch {
-      // Ignore JSON parse failure
+      const res = await fetch(url, {
+        ...options,
+        headers,
+        credentials: 'include',
+      });
+
+      if (
+        attempt < maxAttempts &&
+        (res.status === 502 || res.status === 503 || res.status === 504)
+      ) {
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+
+      return await parseResponseSafely<T>(res, url);
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
     }
-    throw new Error(message);
   }
 
-  return res.json() as Promise<T>;
+  throw lastError || new Error('Network request failed');
 }
 
 const CHUNK_SIZE = 256 * 1024; // 256 KB chunks per image
@@ -88,24 +158,15 @@ export async function uploadImageChunked(params: {
       'x-chunk-index': String(idx),
     });
 
-    const chunkRes = await fetch(`/api/uploads/${initRes.uploadId}/chunk`, {
+    const chunkUrl = `/api/uploads/${initRes.uploadId}/chunk`;
+    const chunkRes = await fetch(chunkUrl, {
       method: 'POST',
       headers,
       body: arrayBuffer,
       credentials: 'include',
     });
 
-    if (!chunkRes.ok) {
-      let msg = `Chunk ${idx + 1}/${totalChunks} upload failed`;
-      try {
-        const d = await chunkRes.json();
-        if (d?.error) msg = d.error;
-      } catch {
-        // Ignore
-      }
-      throw new Error(msg);
-    }
-
+    await parseResponseSafely<{ ok: boolean }>(chunkRes, chunkUrl);
     onChunkProgress?.(idx + 1, totalChunks);
   }
 

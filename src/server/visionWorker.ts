@@ -132,7 +132,21 @@ function boxIoU(a: RawBoxDetection, b: RawBoxDetection): number {
   return inter / (areaA + areaB - inter);
 }
 
-function applyNms(boxes: RawBoxDetection[], iouThresh = 0.55): RawBoxDetection[] {
+function boxArea(b: RawBoxDetection): number {
+  return Math.max(1, (b.x2 - b.x1) * (b.y2 - b.y1));
+}
+
+function boxContainment(inner: RawBoxDetection, outer: RawBoxDetection): number {
+  const ix1 = Math.max(inner.x1, outer.x1);
+  const iy1 = Math.max(inner.y1, outer.y1);
+  const ix2 = Math.min(inner.x2, outer.x2);
+  const iy2 = Math.min(inner.y2, outer.y2);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  return (iw * ih) / boxArea(inner);
+}
+
+function applyNms(boxes: RawBoxDetection[], iouThresh = 0.5): RawBoxDetection[] {
   const sorted = [...boxes].sort((a, b) => b.confidence - a.confidence);
   const kept: RawBoxDetection[] = [];
   for (const cand of sorted) {
@@ -143,7 +157,25 @@ function applyNms(boxes: RawBoxDetection[], iouThresh = 0.55): RawBoxDetection[]
       kept.push(cand);
     }
   }
-  return kept.slice(0, 25);
+
+  // Suppress giant group-boxes that enclose >= 2 tighter same-class boxes
+  const finalBoxes: RawBoxDetection[] = [];
+  for (let i = 0; i < kept.length; i++) {
+    const parent = kept[i];
+    const pArea = boxArea(parent);
+    let enclosedCount = 0;
+    for (let j = 0; j < kept.length; j++) {
+      if (i === j || kept[j].classId !== parent.classId) continue;
+      const cArea = boxArea(kept[j]);
+      if (pArea > cArea * 2.1 && boxContainment(kept[j], parent) >= 0.72) {
+        enclosedCount++;
+      }
+    }
+    if (enclosedCount >= 2) continue;
+    finalBoxes.push(parent);
+  }
+
+  return finalBoxes.slice(0, 35);
 }
 
 function perpDist(
@@ -198,6 +230,81 @@ function extractMaskContour(
   const ry0 = Math.max(0, Math.floor(box.y1 - padY));
   const rx1 = Math.min(imgW - 1, Math.ceil(box.x2 + padX));
   const ry1 = Math.min(imgH - 1, Math.ceil(box.y2 + padY));
+  const roiW = Math.max(1, rx1 - rx0 + 1);
+  const roiH = Math.max(1, ry1 - ry0 + 1);
+
+  // Connected-components BFS inside ROI to discard stray 1-2px noise specks
+  const labels = new Int32Array(roiW * roiH);
+  const queueX: number[] = [];
+  const queueY: number[] = [];
+  let currentLabel = 0;
+  let bestLabel = 0;
+  let bestScore = -1;
+  let totalFg = 0;
+
+  const bx1 = Math.floor(box.x1);
+  const by1 = Math.floor(box.y1);
+  const bx2 = Math.ceil(box.x2);
+  const by2 = Math.ceil(box.y2);
+
+  for (let ly = 0; ly < roiH; ly++) {
+    const gy = ry0 + ly;
+    const imgRow = offset + gy * imgW;
+    const roiRow = ly * roiW;
+    for (let lx = 0; lx < roiW; lx++) {
+      const gx = rx0 + lx;
+      if (maskData[imgRow + gx] === 0 || labels[roiRow + lx] !== 0) continue;
+
+      currentLabel++;
+      let area = 0;
+      let innerOverlap = 0;
+      let head = 0;
+      queueX.length = 0;
+      queueY.length = 0;
+      queueX.push(lx);
+      queueY.push(ly);
+      labels[roiRow + lx] = currentLabel;
+
+      while (head < queueX.length) {
+        const cx = queueX[head];
+        const cy = queueY[head];
+        head++;
+        area++;
+        const absX = rx0 + cx;
+        const absY = ry0 + cy;
+        if (absX >= bx1 && absX <= bx2 && absY >= by1 && absY <= by2) {
+          innerOverlap++;
+        }
+
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= roiH) continue;
+          const nImgRow = offset + (ry0 + ny) * imgW;
+          const nRoiRow = ny * roiW;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx;
+            if (nx < 0 || nx >= roiW) continue;
+            const nIdx = nRoiRow + nx;
+            if (labels[nIdx] === 0 && maskData[nImgRow + (rx0 + nx)] > 0) {
+              labels[nIdx] = currentLabel;
+              queueX.push(nx);
+              queueY.push(ny);
+            }
+          }
+        }
+      }
+
+      totalFg += area;
+      if (area >= 12) {
+        const score = innerOverlap * 2 + area * 0.1;
+        if (score > bestScore) {
+          bestScore = score;
+          bestLabel = currentLabel;
+        }
+      }
+    }
+  }
 
   let minX = imgW;
   let minY = imgH;
@@ -207,25 +314,29 @@ function extractMaskContour(
   let startX = -1;
   let startY = -1;
 
-  for (let y = ry0; y <= ry1; y++) {
-    const rowBase = offset + y * imgW;
-    for (let x = rx0; x <= rx1; x++) {
-      if (maskData[rowBase + x] > 0) {
-        fgCount++;
-        if (startX === -1) {
-          startX = x;
-          startY = y;
+  if (bestLabel > 0) {
+    for (let ly = 0; ly < roiH; ly++) {
+      const gy = ry0 + ly;
+      const roiRow = ly * roiW;
+      for (let lx = 0; lx < roiW; lx++) {
+        if (labels[roiRow + lx] === bestLabel) {
+          const gx = rx0 + lx;
+          fgCount++;
+          if (startX === -1) {
+            startX = gx;
+            startY = gy;
+          }
+          if (gx < minX) minX = gx;
+          if (gx > maxX) maxX = gx;
+          if (gy < minY) minY = gy;
+          if (gy > maxY) maxY = gy;
         }
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
       }
     }
   }
 
   // Fallback to box corners if mask is degenerate
-  if (fgCount < 16 || maxX <= minX || maxY <= minY || startX === -1) {
+  if (totalFg < 16 || fgCount < 16 || maxX <= minX || maxY <= minY || startX === -1) {
     const nx = clamp01(box.x1 / imgW);
     const ny = clamp01(box.y1 / imgH);
     const nw = clamp01((box.x2 - box.x1) / imgW);
@@ -243,7 +354,7 @@ function extractMaskContour(
 
   const isFg = (x: number, y: number): boolean => {
     if (x < rx0 || x > rx1 || y < ry0 || y > ry1) return false;
-    return maskData[offset + y * imgW + x] > 0;
+    return labels[(y - ry0) * roiW + (x - rx0)] === bestLabel;
   };
 
   // Moore-Neighbor 8-connected boundary trace (clockwise starting West)
@@ -262,7 +373,7 @@ function extractMaskContour(
   let cx = startX;
   let cy = startY;
   let enterFrom = 0; // Came from West since startX is leftmost on startY
-  const maxSteps = Math.max(200, ((rx1 - rx0) + (ry1 - ry0)) * 6);
+  const maxSteps = Math.max(240, ((rx1 - rx0) + (ry1 - ry0)) * 7);
 
   for (let step = 0; step < maxSteps; step++) {
     let found = false;
@@ -290,10 +401,10 @@ function extractMaskContour(
   let simplified: Array<{ x: number; y: number }>;
   if (contour.length >= 6) {
     const diag = Math.hypot(maxX - minX, maxY - minY);
-    const eps = Math.max(1.5, diag * 0.015);
+    const eps = Math.max(1.2, diag * 0.011);
     simplified = rdpSimplify(contour, eps);
-    if (simplified.length > 24) {
-      const stride = Math.ceil(simplified.length / 22);
+    if (simplified.length > 32) {
+      const stride = Math.ceil(simplified.length / 28);
       simplified = simplified.filter((_, idx) => idx % stride === 0);
     }
   } else {
@@ -302,7 +413,7 @@ function extractMaskContour(
     const mcy = (minY + maxY) / 2;
     const maxR = Math.hypot(maxX - minX, maxY - minY) * 0.6;
     simplified = [];
-    const numRays = 16;
+    const numRays = 18;
     for (let r = 0; r < numRays; r++) {
       const angle = (r / numRays) * Math.PI * 2;
       const cosA = Math.cos(angle);

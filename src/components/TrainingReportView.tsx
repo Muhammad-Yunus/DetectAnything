@@ -322,14 +322,25 @@ export function TrainingReportView({
                   className={`text-xs font-mono font-semibold ${
                     activeRun.status === 'completed'
                       ? 'text-[#0EA5A4]'
+                      : activeRun.status === 'failed'
+                      ? 'text-red-600'
                       : 'text-[#6927FF]'
                   }`}
                 >
                   {activeRun.status === 'completed'
-                    ? 'Training Complete'
+                    ? activeRun.weightsKey?.endsWith('.pt')
+                      ? 'Training Complete · best.pt ready'
+                      : 'Training Complete'
+                    : activeRun.status === 'failed'
+                    ? 'Training Failed'
                     : `${activeRun.status}... (${activeRun.currentEpoch}/${activeRun.totalEpochs})`}
                 </span>
               </div>
+              {activeRun.status === 'failed' && activeRun.errorMessage && (
+                <div className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                  {activeRun.errorMessage}
+                </div>
+              )}
               <div className="text-xs text-slate-600 mt-1.5 space-y-0.5">
                 <div>
                   <span className="font-semibold">Model Type:</span>{' '}

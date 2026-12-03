@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Play,
@@ -14,6 +14,7 @@ import type {
   DatasetVersion,
   TrainingRun,
   SmartPlan,
+  VisionEngineStatus,
 } from '../types';
 
 interface VersionsTrainViewProps {
@@ -51,6 +52,19 @@ export function VersionsTrainView({
   const [epochs, setEpochs] = useState(50);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [visionStatus, setVisionStatus] = useState<VisionEngineStatus | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<VisionEngineStatus>('/api/vision/status')
+      .then((res) => {
+        if (active) setVisionStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const usable = images.filter((i) => i.status !== 'rejected');
   const trainCount = usable.filter((i) => i.split === 'train').length;
@@ -351,9 +365,16 @@ export function VersionsTrainView({
                 </div>
 
                 <div className="pt-2 flex items-center justify-between flex-wrap gap-3">
-                  <div className="text-xs text-slate-500 tabular-nums">
-                    Output: <span className="font-mono text-slate-800">{expectedTotal} images</span> ·{' '}
-                    <span className="font-mono text-slate-800">{epochs} epochs</span>
+                  <div className="text-xs text-slate-500 tabular-nums space-y-0.5">
+                    <div>
+                      Output: <span className="font-mono text-slate-800">{expectedTotal} images</span> ·{' '}
+                      <span className="font-mono text-slate-800">{epochs} epochs</span>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500">
+                      {visionStatus?.yoloTrainReady
+                        ? `Runtime: Ultralytics CUDA/GPU (${visionStatus.gpuName || visionStatus.device.toUpperCase()}) → best.pt`
+                        : 'Runtime: Node CPU preview mode (install requirements-gpu.txt on CUDA server/PC/Colab for .pt weights)'}
+                    </div>
                   </div>
 
                   <button

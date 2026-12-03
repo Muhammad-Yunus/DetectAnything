@@ -1,0 +1,14 @@
+# DetectAnything GPU Vision & YOLO Training Runtime
+# Install in Google Colab, Linux GPU servers, or Windows/Linux NVIDIA PCs:
+#   pip install -r requirements-gpu.txt
+# Note: On PCs/servers without pre-installed CUDA PyTorch, install PyTorch CUDA first from https://pytorch.org
+
+torch>=2.3.0
+torchvision>=0.18.0
+transformers>=4.44.0
+accelerate>=0.33.0
+ultralytics>=8.3.20
+opencv-python-headless>=4.10.0
+pillow>=10.3.0
+numpy>=1.26.0
+timm>=1.0.8

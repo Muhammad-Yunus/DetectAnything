@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Zap,
   Check,
@@ -16,6 +16,7 @@ import type {
   DatasetImage,
   Annotation,
   ProjectClassDef,
+  VisionEngineStatus,
 } from '../types';
 import { AuthImage } from './AuthImage';
 
@@ -37,6 +38,8 @@ export function AnnotateView({
   onProceedToTrain,
 }: AnnotateViewProps) {
   const [classes, setClasses] = useState<ProjectClassDef[]>(project.classes);
+  const [threshold, setThreshold] = useState(0.28);
+  const [visionStatus, setVisionStatus] = useState<VisionEngineStatus | null>(null);
   const [runningAutodistill, setRunningAutodistill] = useState(false);
   const [autodistillProgress, setAutodistillProgress] = useState<string | null>(null);
   const [autodistillError, setAutodistillError] = useState<string | null>(null);
@@ -44,6 +47,22 @@ export function AnnotateView({
   const [activeTab, setActiveTab] = useState<'all' | 'todo' | 'approved' | 'rejected'>('all');
   const [bulkLoading, setBulkLoading] = useState(false);
   const [showAddDatasetModal, setShowAddDatasetModal] = useState(false);
+
+  const isSegmentation =
+    project.taskType === 'instance-segmentation' &&
+    project.baseModel.toLowerCase().trim() !== 'grounding dino';
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<VisionEngineStatus>('/api/vision/status')
+      .then((res) => {
+        if (active) setVisionStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const annsByImage = useMemo(() => {
     const map = new Map<string, Annotation[]>();
@@ -91,29 +110,66 @@ export function AnnotateView({
 
     setRunningAutodistill(true);
     try {
-      const visionStatus = await apiFetch<{
-        mode: string;
-        engine: string;
-        modelsCached: boolean;
-      }>('/api/vision/status');
+      const status = await apiFetch<VisionEngineStatus>('/api/vision/status');
+      setVisionStatus(status);
 
-      if (visionStatus.mode === 'local-onnx' && !visionStatus.modelsCached) {
-        setAutodistillProgress('Downloading Grounding DINO + SlimSAM ONNX weights...');
+      const needsOnnxPrepare = status.mode === 'local-onnx' && !status.modelsCached;
+      const needsGpuPrepare =
+        status.mode === 'python-gpu' &&
+        (!status.gpuModelsCached?.gdino || (isSegmentation && !status.gpuModelsCached?.sam));
+
+      if (needsOnnxPrepare || needsGpuPrepare) {
+        const target = needsGpuPrepare ? 'gpu' : 'onnx';
+        setAutodistillProgress(
+          isSegmentation
+            ? `Downloading Grounding DINO + ${needsGpuPrepare ? 'SAM' : 'SlimSAM'} weights...`
+            : 'Downloading Grounding DINO weights...'
+        );
         await apiFetch('/api/vision/prepare', {
           method: 'POST',
-          body: JSON.stringify({}),
+          body: JSON.stringify({ async: true, needSam: isSegmentation, target }),
         });
+
+        // Poll setup status until background download finishes
+        while (true) {
+          await new Promise((r) => setTimeout(r, 1200));
+          const poll = await apiFetch<{
+            setup: {
+              preparingModels: boolean;
+              lastStatus: string;
+              lastError: string | null;
+              lastMessage: string | null;
+              logs: string[];
+            };
+          }>('/api/vision/setup-status');
+
+          const latestLine = poll.setup.logs[poll.setup.logs.length - 1];
+          if (latestLine) {
+            setAutodistillProgress(latestLine);
+          } else if (poll.setup.lastMessage) {
+            setAutodistillProgress(poll.setup.lastMessage);
+          }
+
+          if (!poll.setup.preparingModels) {
+            if (poll.setup.lastStatus === 'failed') {
+              throw new Error(poll.setup.lastError || 'Model preparation failed');
+            }
+            break;
+          }
+        }
       }
 
-      const CHUNK_SIZE = 3;
+      // Use chunk size 1 on CPU to avoid reverse-proxy 504 timeouts, larger chunks on CUDA/MPS GPU
+      const CHUNK_SIZE = status.gpuVisionReady ? 6 : 1;
       let processed = 0;
       let totalDetections = 0;
-      let engineName = visionStatus.engine;
+      let engineName = status.engine;
+      const runStepLabel = isSegmentation ? 'Grounding DINO + SAM' : 'Grounding DINO';
 
       for (let i = 0; i < images.length; i += CHUNK_SIZE) {
         const chunkIds = images.slice(i, i + CHUNK_SIZE).map((img) => img.id);
         setAutodistillProgress(
-          `Running Grounding DINO + SAM (${processed}/${images.length} images)...`
+          `Running ${runStepLabel} (${processed}/${images.length} images)...`
         );
 
         const res = await apiFetch<{
@@ -126,6 +182,7 @@ export function AnnotateView({
             imageIds: chunkIds,
             classes: cleanClasses,
             autoApprove,
+            threshold,
           }),
         });
 
@@ -136,7 +193,9 @@ export function AnnotateView({
       }
 
       setAutodistillSummary(
-        `${engineName} labeled ${processed} images with ${totalDetections} object masks/boxes.`
+        `${engineName} labeled ${processed} images with ${totalDetections} ${
+          isSegmentation ? 'object masks' : 'bounding boxes'
+        }.`
       );
     } catch (err) {
       setAutodistillError(
@@ -169,11 +228,22 @@ export function AnnotateView({
           No images to annotate yet
         </h2>
         <p className="text-sm text-slate-500 mt-1">
-          Upload images in the Upload Data tab first, then return here to run SAM Autodistill or manual labeling.
+          Upload images in the Upload Data tab first, then return here to run Autodistill or manual labeling.
         </p>
       </div>
     );
   }
+
+  const activeDetectorLabel = visionStatus?.gpuVisionReady
+    ? `Grounding DINO Base (${visionStatus.gpuName || visionStatus.device.toUpperCase()})`
+    : 'Grounding DINO (CPU ONNX)';
+  const activeSamLabel = visionStatus?.gpuVisionReady
+    ? visionStatus.segmentationModel
+    : 'SlimSAM (CPU ONNX)';
+
+  const headerModelTitle = isSegmentation
+    ? `Auto Label · ${activeDetectorLabel} + ${activeSamLabel}`
+    : `Auto Label · ${activeDetectorLabel}`;
 
   return (
     <div className="space-y-6">
@@ -184,7 +254,9 @@ export function AnnotateView({
             Autodistill & Annotate
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Run {project.baseModel} prompts across your batch, then inspect or edit masks manually.
+            {isSegmentation
+              ? `Run ${project.baseModel} prompts across your batch, then inspect or edit masks manually.`
+              : 'Run Grounding DINO bounding-box prompts across your batch (no SAM mask step needed for Object Detection).'}
           </p>
         </div>
 
@@ -215,13 +287,15 @@ export function AnnotateView({
       <div className="rounded-xl border border-slate-200 bg-white p-5">
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-6">
           <div className="flex-1 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
               <div>
                 <h2 className="font-display text-sm font-bold text-slate-900">
-                  Auto Label · Grounding DINO + SlimSAM (ONNX)
+                  {headerModelTitle}
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Zero-shot vision detection (Grounding DINO) + pixel mask segmentation (SAM) — runs without an LLM.
+                  {isSegmentation
+                    ? 'Zero-shot vision detection (Grounding DINO) + pixel mask segmentation (SAM) — runs without an LLM.'
+                    : 'Zero-shot bounding-box detection (Grounding DINO only — SAM skipped for Object Detection).'}
                 </p>
               </div>
               <button
@@ -300,14 +374,33 @@ export function AnnotateView({
           </div>
 
           {/* Right CTA Column */}
-          <div className="lg:w-72 shrink-0 rounded-lg border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between space-y-3">
-            <div className="text-xs text-slate-600 space-y-1">
+          <div className="lg:w-76 shrink-0 rounded-lg border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-between space-y-3">
+            <div className="text-xs text-slate-600 space-y-1.5">
               <div className="font-semibold text-slate-900">
                 Batch Target ({images.length} images)
               </div>
               <p>
-                {project.baseModel} detects & segments objects matching your prompt. You can review or manually edit every mask afterward.
+                {isSegmentation
+                  ? 'Detects & segments objects matching your prompt. Edit any mask manually afterward.'
+                  : 'Detects tight bounding boxes matching your prompt. Edit any box manually afterward.'}
               </p>
+              <div className="pt-1">
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 mb-1">
+                  <span>Confidence Threshold</span>
+                  <span className="font-mono font-semibold text-[#6927FF] tabular-nums">
+                    {threshold.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.15}
+                  max={0.65}
+                  step={0.05}
+                  value={threshold}
+                  onChange={(e) => setThreshold(Number(e.target.value))}
+                  className="w-full accent-[#6927FF]"
+                />
+              </div>
             </div>
 
             <div className="space-y-2">
@@ -321,7 +414,10 @@ export function AnnotateView({
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span className="truncate">
-                      {autodistillProgress || 'Running Grounding DINO + SAM...'}
+                      {autodistillProgress ||
+                        (isSegmentation
+                          ? 'Running Grounding DINO + SAM...'
+                          : 'Running Grounding DINO...')}
                     </span>
                   </>
                 ) : (

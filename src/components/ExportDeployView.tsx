@@ -51,6 +51,7 @@ export function ExportDeployView({
   const [testing, setTesting] = useState(false);
   const [testError, setTestError] = useState<string | null>(null);
   const [testLatency, setTestLatency] = useState<number | null>(null);
+  const [testModelSource, setTestModelSource] = useState<string | null>(null);
   const [testDetections, setTestDetections] = useState<
     Array<{
       className: string;
@@ -144,6 +145,7 @@ preds = model.predict("sample.jpg", conf=0.35)`;
           confidence: number;
         }>;
         inferenceMs: number;
+        modelSource?: string;
       }>(`/api/projects/${project.id}/test-inference`, {
         method: 'POST',
         body: JSON.stringify({
@@ -153,6 +155,7 @@ preds = model.predict("sample.jpg", conf=0.35)`;
       });
       setTestDetections(res.detections);
       setTestLatency(res.inferenceMs);
+      setTestModelSource(res.modelSource || null);
     } catch (err) {
       setTestError(
         err instanceof Error ? err.message : 'Inference test failed'
@@ -290,8 +293,12 @@ preds = model.predict("sample.jpg", conf=0.35)`;
                 Live Model Test Sandbox
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                {latestCompleted
-                  ? `Testing ${latestCompleted.targetModel} (${(latestCompleted.map50 * 100).toFixed(1)}% mAP)`
+                {testModelSource
+                  ? testModelSource
+                  : latestCompleted
+                  ? `${latestCompleted.targetModel} (${(latestCompleted.map50 * 100).toFixed(1)}% mAP${
+                      latestCompleted.weightsKey?.endsWith('.pt') ? ' · best.pt' : ''
+                    })`
                   : `Testing ${project.targetModel} classes via ${project.baseModel}`}
               </p>
             </div>

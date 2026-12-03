@@ -177,3 +177,83 @@ export interface HealthMetrics {
     height: number;
   }>;
 }
+
+export interface VisionEngineStatus {
+  mode: string;
+  engine: string;
+  detectionModel: string;
+  segmentationModel: string;
+  modelsCached: boolean;
+  onnxModelsCached?: boolean;
+  gpuModelsCached?: {
+    gdino: boolean;
+    sam: boolean;
+  };
+  preparing: boolean;
+  llmUsed: boolean;
+  gpuAvailable: boolean;
+  gpuVisionReady: boolean;
+  yoloTrainReady: boolean;
+  device: 'cuda' | 'mps' | 'cpu';
+  gpuName: string | null;
+  vramGb: number | null;
+  pythonAvailable: boolean;
+  pythonBin?: string | null;
+  pythonVersion?: string | null;
+  transformersAvailable?: boolean;
+  ultralyticsAvailable: boolean;
+  cv2Available?: boolean;
+  recommendedSetupCommand: string;
+}
+
+export interface RuntimeConfigSnapshot {
+  pythonBin: string;
+  visionDevice: 'auto' | 'cuda' | 'mps' | 'cpu';
+  gdinoModel: string;
+  samModel: string;
+  visionApiUrl: string;
+  hasVisionApiToken: boolean;
+}
+
+export interface HardwareCapabilitiesSnapshot {
+  platform: string;
+  arch: string;
+  cpuCount: number;
+  systemRamGb: number;
+  pythonAvailable: boolean;
+  pythonBin: string | null;
+  pythonVersion: string | null;
+  torchAvailable: boolean;
+  cudaAvailable: boolean;
+  mpsAvailable: boolean;
+  device: 'cuda' | 'mps' | 'cpu';
+  gpuCount: number;
+  gpuName: string | null;
+  vramGb: number | null;
+  cudaVersion: string | null;
+  transformersAvailable: boolean;
+  ultralyticsAvailable: boolean;
+  cv2Available: boolean;
+  gpuVisionReady: boolean;
+  yoloTrainReady: boolean;
+  recommendedDetectionModel: string;
+  recommendedSamModel: string;
+  gpuModelsCached: {
+    gdino: boolean;
+    sam: boolean;
+  };
+  probeError: string | null;
+}
+
+export interface VisionSetupStatus {
+  installingDeps: boolean;
+  preparingModels: boolean;
+  activeTask: 'idle' | 'install-deps' | 'prepare-gpu' | 'prepare-onnx';
+  lastStatus: 'idle' | 'running' | 'completed' | 'failed';
+  lastMessage: string | null;
+  lastError: string | null;
+  logs: string[];
+  updatedAt: number;
+}
+
+

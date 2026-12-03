@@ -47,13 +47,26 @@ import {
   runAutodistillBatch,
   getVisionEngineStatus,
   prepareVisionModels,
+  getVisionSetupState,
+  startPipInstallJob,
+  startVisionPrepareJob,
+  resetGpuVisionRuntime,
 } from './src/server/autodistill.ts';
+import { detectHardwareCapabilities } from './src/server/hardware.ts';
+import {
+  loadRuntimeConfigOnBoot,
+  getPublicRuntimeConfig,
+  updateRuntimeConfig,
+} from './src/server/runtimeConfig.ts';
 import {
   buildSmartPipelinePlan,
   runSmartTrainingPipeline,
   createDatasetZipStream,
   buildDataYaml,
+  runTrainedYoloInference,
 } from './src/server/pipeline.ts';
+
+sharp.cache(false);
 
 const PORT = Number(process.env.PORT || 3000);
 const UPLOAD_TEMP_ROOT = path.resolve(os.tmpdir(), 'detectanything-chunks');
@@ -228,6 +241,7 @@ async function ensureTablesIfConnected(): Promise<void> {
 }
 
 async function startServer() {
+  await loadRuntimeConfigOnBoot();
   await fs.mkdir(UPLOAD_TEMP_ROOT, { recursive: true });
   const dbStatus = await verifyDatabaseConnection();
   if (dbStatus.ok) {
@@ -268,9 +282,80 @@ async function startServer() {
     res.json(visionEngine);
   });
 
-  app.post('/api/vision/prepare', requireAuth, async (_req, res) => {
+  app.get('/api/vision/runtime', requireAuth, async (req, res) => {
     try {
-      const result = await prepareVisionModels();
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const hardware = await detectHardwareCapabilities(refresh);
+      const status = await getVisionEngineStatus();
+      res.json({
+        config: getPublicRuntimeConfig(),
+        status,
+        setup: getVisionSetupState(),
+        hardware,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to inspect vision runtime',
+      });
+    }
+  });
+
+  app.put('/api/vision/runtime', requireAuth, async (req, res) => {
+    try {
+      const config = await updateRuntimeConfig({
+        pythonBin: req.body?.pythonBin,
+        visionDevice: req.body?.visionDevice,
+        gdinoModel: req.body?.gdinoModel,
+        samModel: req.body?.samModel,
+        visionApiUrl: req.body?.visionApiUrl,
+        visionApiToken: req.body?.visionApiToken,
+        clearVisionApiToken: Boolean(req.body?.clearVisionApiToken),
+      });
+      resetGpuVisionRuntime();
+      const hardware = await detectHardwareCapabilities(true);
+      const status = await getVisionEngineStatus();
+      res.json({ ok: true, config, status, hardware });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid runtime configuration',
+      });
+    }
+  });
+
+  app.post('/api/vision/install-deps', requireAuth, async (_req, res) => {
+    try {
+      const setup = await startPipInstallJob();
+      res.json({ ok: true, setup });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to start GPU dependency installation',
+      });
+    }
+  });
+
+  app.get('/api/vision/setup-status', requireAuth, async (_req, res) => {
+    const [status, setup] = await Promise.all([
+      getVisionEngineStatus(),
+      Promise.resolve(getVisionSetupState()),
+    ]);
+    res.json({ setup, status });
+  });
+
+  app.post('/api/vision/prepare', requireAuth, async (req, res) => {
+    try {
+      const needSam = req.body?.needSam !== false;
+      const target =
+        req.body?.target === 'gpu' || req.body?.target === 'onnx'
+          ? req.body.target
+          : 'auto';
+
+      if (req.body?.async === true) {
+        const setup = await startVisionPrepareJob({ needSam, target });
+        res.json({ ok: true, async: true, setup });
+        return;
+      }
+
+      const result = await prepareVisionModels(needSam);
       res.json(result);
     } catch (err) {
       console.error('Vision model prepare error:', err);
@@ -278,10 +363,135 @@ async function startServer() {
         error:
           err instanceof Error
             ? err.message
-            : 'Failed to download Grounding DINO + SAM ONNX weights',
+            : 'Failed to prepare Grounding DINO / SAM vision weights',
       });
     }
   });
+
+  app.post(
+    '/api/vision/self-test',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const taskType =
+          req.body?.taskType === 'instance-segmentation'
+            ? 'instance-segmentation'
+            : 'object-detection';
+        const prompt = String(req.body?.prompt || 'object').trim() || 'object';
+        const thresholdRaw = Number(req.body?.threshold);
+        const threshold = Number.isFinite(thresholdRaw)
+          ? Math.max(0.12, Math.min(0.85, thresholdRaw))
+          : 0.25;
+
+        let imageBuffer: Buffer | null = null;
+        let mimeType = String(req.body?.mimeType || 'image/jpeg');
+        let imageSourceLabel = 'Uploaded test image';
+
+        const base64Raw = String(req.body?.imageBase64 || '').trim();
+        if (base64Raw) {
+          const clean = base64Raw.includes(',') ? base64Raw.split(',')[1] : base64Raw;
+          imageBuffer = Buffer.from(clean, 'base64');
+        } else {
+          // Try using user's most recent uploaded image first for realistic testing
+          const userProjs = await db
+            .select({ id: projects.id })
+            .from(projects)
+            .where(eq(projects.userId, req.user!.id));
+          if (userProjs.length > 0) {
+            const projIds = userProjs.map((p) => p.id);
+            const [sampleImg] = await db
+              .select()
+              .from(images)
+              .where(inArray(images.projectId, projIds))
+              .orderBy(desc(images.createdAt))
+              .limit(1);
+            if (sampleImg) {
+              try {
+                imageBuffer = await getStorageObject(
+                  sampleImg.storageKey,
+                  sampleImg.storageBucket,
+                  sampleImg.storageBackend
+                );
+                mimeType = sampleImg.mimeType || 'image/jpeg';
+                imageSourceLabel = `Project image (${sampleImg.filename})`;
+              } catch {
+                imageBuffer = null;
+              }
+            }
+          }
+        }
+
+        if (!imageBuffer) {
+          // Generate clean synthetic sample scene with distinct objects
+          const svgScene = `<svg width="640" height="420" xmlns="http://www.w3.org/2000/svg">
+            <rect width="640" height="420" fill="#E2E8F0"/>
+            <rect x="0" y="290" width="640" height="130" fill="#CBD5E1"/>
+            <circle cx="195" cy="210" r="85" fill="#DC2626"/>
+            <rect x="188" y="102" width="14" height="32" rx="4" fill="#15803D"/>
+            <rect x="370" y="150" width="165" height="145" rx="14" fill="#2563EB"/>
+          </svg>`;
+          imageBuffer = await sharp(Buffer.from(svgScene))
+            .jpeg({ quality: 92 })
+            .toBuffer();
+          mimeType = 'image/jpeg';
+          imageSourceLabel = 'Built-in synthetic test scene';
+        }
+
+        const normalizedPreview = await sharp(imageBuffer)
+          .rotate()
+          .resize(960, 960, { fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 90 })
+          .toBuffer();
+
+        const startMs = Date.now();
+        const batchRes = await runAutodistillBatch({
+          images: [
+            {
+              imageId: 'self-test',
+              imageBuffer: normalizedPreview,
+              mimeType: 'image/jpeg',
+            },
+          ],
+          classes: [
+            {
+              id: 'self-test-cls',
+              name: prompt,
+              prompt,
+              color: '#D4FF00',
+            },
+          ],
+          taskType,
+          baseModel:
+            taskType === 'instance-segmentation'
+              ? 'Grounding DINO + SAM'
+              : 'Grounding DINO',
+          threshold,
+        });
+
+        const first = batchRes[0];
+        const status = await getVisionEngineStatus();
+
+        res.json({
+          ok: true,
+          engine: first?.engine || status.engine,
+          mode: status.mode,
+          device: status.device,
+          taskType,
+          prompt,
+          imageSource: imageSourceLabel,
+          latencyMs: Date.now() - startMs,
+          detections: first?.detections || [],
+          previewBase64: `data:image/jpeg;base64,${normalizedPreview.toString('base64')}`,
+        });
+      } catch (err) {
+        console.error('Vision self-test error:', err);
+        res.status(500).json({
+          error:
+            err instanceof Error ? err.message : 'Vision model self-test failed',
+        });
+      }
+    }
+  );
 
   app.use('/api', (req, res, next) => {
     if (req.path === '/health') {
@@ -997,6 +1207,11 @@ async function startServer() {
           loadedImages.push({ row: img, buffer: buf });
         }
 
+        const thresholdRaw = Number(req.body?.threshold);
+        const threshold = Number.isFinite(thresholdRaw)
+          ? Math.max(0.12, Math.min(0.85, thresholdRaw))
+          : 0.28;
+
         const batchOutputs = await runAutodistillBatch({
           images: loadedImages.map((item) => ({
             imageId: item.row.id,
@@ -1006,12 +1221,17 @@ async function startServer() {
           classes: overrideClasses,
           taskType: proj.taskType,
           baseModel: proj.baseModel,
+          threshold,
         });
 
         const outputById = new Map(
           batchOutputs.map((o) => [o.imageId, o.detections])
         );
-        const engineUsed = batchOutputs[0]?.engine || 'Grounding DINO + SlimSAM (ONNX)';
+        const engineUsed =
+          batchOutputs[0]?.engine ||
+          (proj.taskType === 'object-detection'
+            ? 'Grounding DINO (ONNX)'
+            : 'Grounding DINO + SlimSAM (ONNX)');
         const results: Array<{ imageId: string; filename: string; detections: number }> = [];
 
         for (const { row: img } of loadedImages) {
@@ -1094,6 +1314,11 @@ async function startServer() {
           return;
         }
 
+        const thresholdRaw = Number(req.body?.threshold);
+        const threshold = Number.isFinite(thresholdRaw)
+          ? Math.max(0.12, Math.min(0.85, thresholdRaw))
+          : 0.28;
+
         const buf = await getStorageObject(img.storageKey, img.storageBucket, img.storageBackend);
         const detections = await runAutodistillOnImage({
           imageBuffer: buf,
@@ -1101,6 +1326,7 @@ async function startServer() {
           classes: proj.classes,
           taskType: proj.taskType,
           baseModel: proj.baseModel,
+          threshold,
         });
 
         await db.delete(annotations).where(eq(annotations.imageId, img.id));
@@ -1646,18 +1872,38 @@ async function startServer() {
         const buf = Buffer.from(cleanBase64, 'base64');
 
         const startMs = Date.now();
+        const trainedResult = await runTrainedYoloInference({
+          projectId: proj.id,
+          imageBuffer: buf,
+          conf: 0.25,
+        }).catch((err) => {
+          console.warn('[TestInference] Trained .pt fallback warning:', err);
+          return null;
+        });
+
+        if (trainedResult) {
+          res.json({
+            detections: trainedResult.detections,
+            inferenceMs: Date.now() - startMs,
+            targetModel: trainedResult.targetModel,
+            modelSource: `Trained ${trainedResult.targetModel} weights (.pt · ${trainedResult.device.toUpperCase()})`,
+          });
+          return;
+        }
+
         const detections = await runAutodistillOnImage({
           imageBuffer: buf,
           mimeType,
           classes: proj.classes,
           taskType: proj.taskType,
-          baseModel: `${proj.targetModel} (Distilled from ${proj.baseModel})`,
+          baseModel: proj.baseModel,
         });
 
         res.json({
           detections,
           inferenceMs: Date.now() - startMs,
           targetModel: proj.targetModel,
+          modelSource: `${proj.baseModel} zero-shot preview`,
         });
       } catch (err) {
         console.error('Test inference error:', err);

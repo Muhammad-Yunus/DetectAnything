@@ -14,6 +14,7 @@ import {
   Menu,
   X,
   Loader2,
+  Cpu,
 } from 'lucide-react';
 import { apiFetch, setAuthToken } from './lib/api';
 import type {
@@ -30,6 +31,7 @@ import type {
 import { BrandMark } from './components/BrandMark';
 import { AuthView } from './components/AuthView';
 import { ProjectsHome } from './components/ProjectsHome';
+import { RuntimeModelsView } from './components/RuntimeModelsView';
 import { AuthImage } from './components/AuthImage';
 import { ProjectOverview } from './components/ProjectOverview';
 import { UploadView } from './components/UploadView';
@@ -70,6 +72,7 @@ export default function App() {
   const [openNewModalFromRail, setOpenNewModalFromRail] = useState(false);
 
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [homeView, setHomeView] = useState<'projects' | 'runtime'>('projects');
   const [activeTab, setActiveTab] = useState<ProjectTab>('overview');
   const [workspace, setWorkspace] = useState<ProjectWorkspacePayload | null>(null);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
@@ -235,6 +238,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setSelectedProjectId(null);
+              setHomeView('projects');
               setMobileSidebarOpen(false);
               void refreshProjects();
             }}
@@ -325,6 +329,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setSelectedProjectId(null);
+              setHomeView('projects');
               void refreshProjects();
             }}
             title="DetectAnything Home"
@@ -339,11 +344,12 @@ export default function App() {
             type="button"
             onClick={() => {
               setSelectedProjectId(null);
+              setHomeView('projects');
               void refreshProjects();
             }}
             title="Projects"
             className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
-              !selectedProjectId
+              !selectedProjectId && homeView === 'projects'
                 ? 'bg-[#2E235C] text-white'
                 : 'text-slate-400 hover:text-white hover:bg-white/10'
             }`}
@@ -355,6 +361,23 @@ export default function App() {
             type="button"
             onClick={() => {
               setSelectedProjectId(null);
+              setHomeView('runtime');
+            }}
+            title="Vision Runtime & Models"
+            className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+              !selectedProjectId && homeView === 'runtime'
+                ? 'bg-[#2E235C] text-white'
+                : 'text-slate-400 hover:text-white hover:bg-white/10'
+            }`}
+          >
+            <Cpu className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedProjectId(null);
+              setHomeView('projects');
               setOpenNewModalFromRail(true);
             }}
             title="New Project"
@@ -434,7 +457,10 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={() => setSelectedProjectId(null)}
+              onClick={() => {
+                setSelectedProjectId(null);
+                setHomeView('projects');
+              }}
               className="flex items-center gap-2 min-w-0 cursor-pointer"
             >
               <BrandMark className="w-6 h-6 shrink-0" />
@@ -443,14 +469,32 @@ export default function App() {
               </span>
             </button>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            aria-label="Sign out"
-            className="p-1.5 text-slate-300 hover:text-white cursor-pointer"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedProjectId(null);
+                setHomeView('runtime');
+              }}
+              aria-label="Vision Runtime & Models"
+              title="Vision Runtime & Models"
+              className={`p-1.5 rounded-md cursor-pointer ${
+                !selectedProjectId && homeView === 'runtime'
+                  ? 'bg-[#2E235C] text-white'
+                  : 'text-slate-300 hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <Cpu className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              aria-label="Sign out"
+              className="p-1.5 text-slate-300 hover:text-white cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </header>
 
         {/* Desktop Tablet-only Drawer Trigger when inside a project on md..lg */}
@@ -470,18 +514,22 @@ export default function App() {
 
         {/* Viewport Content */}
         {!selectedProjectId ? (
-          <ProjectsHome
-            projects={projects}
-            storage={storage}
-            loading={loadingProjects}
-            onSelectProject={(id) => {
-              setSelectedProjectId(id);
-              setActiveTab('overview');
-            }}
-            onRefresh={refreshProjects}
-            externalOpenNewModal={openNewModalFromRail}
-            onCloseExternalModal={() => setOpenNewModalFromRail(false)}
-          />
+          homeView === 'runtime' ? (
+            <RuntimeModelsView />
+          ) : (
+            <ProjectsHome
+              projects={projects}
+              storage={storage}
+              loading={loadingProjects}
+              onSelectProject={(id) => {
+                setSelectedProjectId(id);
+                setActiveTab('overview');
+              }}
+              onRefresh={refreshProjects}
+              externalOpenNewModal={openNewModalFromRail}
+              onCloseExternalModal={() => setOpenNewModalFromRail(false)}
+            />
+          )
         ) : loadingWorkspace && !workspace ? (
           <div className="flex-1 flex items-center justify-center text-slate-500 text-sm">
             <Loader2 className="w-5 h-5 animate-spin mr-2 text-[#6927FF]" />

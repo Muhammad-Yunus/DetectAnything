@@ -338,11 +338,17 @@ export function ProjectsHome({
                   </label>
                   <select
                     value={taskType}
-                    onChange={(e) =>
-                      setTaskType(
-                        e.target.value as 'instance-segmentation' | 'object-detection'
-                      )
-                    }
+                    onChange={(e) => {
+                      const nextTask = e.target.value as
+                        | 'instance-segmentation'
+                        | 'object-detection';
+                      setTaskType(nextTask);
+                      if (nextTask === 'object-detection') {
+                        setBaseModel('Grounding DINO');
+                      } else if (baseModel === 'Grounding DINO') {
+                        setBaseModel('Grounding DINO + SAM');
+                      }
+                    }}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-[#6927FF] focus:outline-none"
                   >
                     <option value="instance-segmentation">Instance Segmentation (SAM Masks)</option>
