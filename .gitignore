@@ -9,4 +9,5 @@ coverage/
 .rustfs-local/
 .model-cache/
 .runtime-config.json
+public/assets/aistudio/
 
