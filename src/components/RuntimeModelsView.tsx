@@ -763,44 +763,48 @@ export function RuntimeModelsView() {
                   <span className="font-mono">{testResult.device.toUpperCase()}</span>
                 </div>
 
-                <div className="relative rounded-lg overflow-hidden bg-slate-950 border border-slate-200 max-h-72 flex items-center justify-center">
-                  <img
-                    src={testResult.previewBase64}
-                    alt="Model self-test output"
-                    className="max-h-72 w-auto object-contain"
-                  />
-                  {testResult.detections.length > 0 && (
-                    <svg
-                      viewBox="0 0 1 1"
-                      preserveAspectRatio="none"
-                      className="absolute inset-0 w-full h-full pointer-events-none"
-                    >
-                      {testResult.detections.map((det, idx) => (
-                        <g key={idx}>
-                          {testResult.taskType === 'instance-segmentation' &&
-                            det.points &&
-                            det.points.length >= 3 && (
-                              <polygon
-                                points={det.points.map((p) => `${p.x},${p.y}`).join(' ')}
-                                fill="#D4FF00"
-                                fillOpacity={0.35}
-                                stroke="#D4FF00"
-                                strokeWidth={0.006}
-                              />
-                            )}
-                          <rect
-                            x={det.x}
-                            y={det.y}
-                            width={det.w}
-                            height={det.h}
-                            fill="transparent"
-                            stroke="#D4FF00"
-                            strokeWidth={0.006}
-                          />
-                        </g>
-                      ))}
-                    </svg>
-                  )}
+                <div className="rounded-lg overflow-hidden bg-slate-950 border border-slate-200 max-h-72 flex items-center justify-center">
+                  <div className="relative inline-block max-w-full">
+                    <img
+                      src={testResult.previewBase64}
+                      alt="Model self-test output"
+                      className="max-h-72 max-w-full w-auto h-auto block"
+                    />
+                    {testResult.detections.length > 0 && (
+                      <svg
+                        viewBox="0 0 1 1"
+                        preserveAspectRatio="none"
+                        className="absolute inset-0 w-full h-full pointer-events-none"
+                      >
+                        {testResult.detections.map((det, idx) => (
+                          <g key={idx}>
+                            {testResult.taskType === 'instance-segmentation' &&
+                              det.points &&
+                              det.points.length >= 3 && (
+                                <polygon
+                                  points={det.points.map((p) => `${p.x},${p.y}`).join(' ')}
+                                  fill="#D4FF00"
+                                  fillOpacity={0.35}
+                                  stroke="#D4FF00"
+                                  strokeWidth={2}
+                                  vectorEffect="non-scaling-stroke"
+                                />
+                              )}
+                            <rect
+                              x={det.x}
+                              y={det.y}
+                              width={det.w}
+                              height={det.h}
+                              fill="transparent"
+                              stroke="#D4FF00"
+                              strokeWidth={2}
+                              vectorEffect="non-scaling-stroke"
+                            />
+                          </g>
+                        ))}
+                      </svg>
+                    )}
+                  </div>
                 </div>
 
                 {testResult.detections.length > 0 ? (

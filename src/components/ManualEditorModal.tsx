@@ -71,6 +71,7 @@ export function ManualEditorModal({
   const [threshold, setThreshold] = useState(0.28);
   const [visionStatus, setVisionStatus] = useState<VisionEngineStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [naturalDims, setNaturalDims] = useState<{ w: number; h: number } | null>(null);
 
   const isSegmentation =
     project.taskType === 'instance-segmentation' &&
@@ -117,6 +118,7 @@ export function ManualEditorModal({
     setPolyPoints([]);
     setDragBox(null);
     setStatusError(null);
+    setNaturalDims(null);
   }, [currentImage?.id, allAnnotations]);
 
   // Keyboard shortcuts (A = Approve, R = Reject, B = Box, P = Polygon, V = Select, Delete = remove)
@@ -393,10 +395,11 @@ export function ManualEditorModal({
 
   if (!currentImage) return null;
 
-  const aspectRatio =
-    currentImage.width && currentImage.height
-      ? currentImage.width / currentImage.height
-      : 4 / 3;
+  const aspectRatio = naturalDims
+    ? naturalDims.w / naturalDims.h
+    : currentImage.width && currentImage.height
+    ? currentImage.width / currentImage.height
+    : 4 / 3;
 
   return (
     <div className="fixed inset-0 z-50 bg-[#0F172A] text-white flex flex-col">
@@ -694,7 +697,8 @@ export function ManualEditorModal({
             <AuthImage
               imageId={currentImage.id}
               alt={currentImage.filename}
-              className="w-full h-full object-contain pointer-events-none"
+              onDimensionsLoad={(w, h) => setNaturalDims({ w, h })}
+              className="w-full h-full object-fill pointer-events-none block"
             />
 
             <svg

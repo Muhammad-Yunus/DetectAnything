@@ -333,49 +333,53 @@ preds = model.predict("sample.jpg", conf=0.35)`;
             </button>
           ) : (
             <div className="space-y-4">
-              <div className="relative rounded-lg overflow-hidden bg-slate-950 border border-slate-200 max-h-80 flex items-center justify-center">
-                <img
-                  src={testPreview}
-                  alt="Inference test preview"
-                  className="max-h-80 w-auto object-contain"
-                />
-                {testDetections.length > 0 && (
-                  <svg
-                    viewBox="0 0 1 1"
-                    preserveAspectRatio="none"
-                    className="absolute inset-0 w-full h-full pointer-events-none"
-                  >
-                    {testDetections.map((det, idx) => {
-                      const clsColor =
-                        project.classes.find((c) => c.name === det.className)
-                          ?.color || '#D4FF00';
-                      return (
-                        <g key={idx}>
-                          {det.points && det.points.length >= 3 && (
-                            <polygon
-                              points={det.points
-                                .map((p) => `${p.x},${p.y}`)
-                                .join(' ')}
-                              fill={clsColor}
-                              fillOpacity={0.35}
+              <div className="rounded-lg overflow-hidden bg-slate-950 border border-slate-200 max-h-80 flex items-center justify-center">
+                <div className="relative inline-block max-w-full">
+                  <img
+                    src={testPreview}
+                    alt="Inference test preview"
+                    className="max-h-80 max-w-full w-auto h-auto block"
+                  />
+                  {testDetections.length > 0 && (
+                    <svg
+                      viewBox="0 0 1 1"
+                      preserveAspectRatio="none"
+                      className="absolute inset-0 w-full h-full pointer-events-none"
+                    >
+                      {testDetections.map((det, idx) => {
+                        const clsColor =
+                          project.classes.find((c) => c.name === det.className)
+                            ?.color || '#D4FF00';
+                        return (
+                          <g key={idx}>
+                            {det.points && det.points.length >= 3 && (
+                              <polygon
+                                points={det.points
+                                  .map((p) => `${p.x},${p.y}`)
+                                  .join(' ')}
+                                fill={clsColor}
+                                fillOpacity={0.35}
+                                stroke={clsColor}
+                                strokeWidth={2}
+                                vectorEffect="non-scaling-stroke"
+                              />
+                            )}
+                            <rect
+                              x={det.x}
+                              y={det.y}
+                              width={det.w}
+                              height={det.h}
+                              fill="transparent"
                               stroke={clsColor}
-                              strokeWidth={0.006}
+                              strokeWidth={2}
+                              vectorEffect="non-scaling-stroke"
                             />
-                          )}
-                          <rect
-                            x={det.x}
-                            y={det.y}
-                            width={det.w}
-                            height={det.h}
-                            fill="transparent"
-                            stroke={clsColor}
-                            strokeWidth={0.006}
-                          />
-                        </g>
-                      );
-                    })}
-                  </svg>
-                )}
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  )}
+                </div>
               </div>
 
               {testError && (

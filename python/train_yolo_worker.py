@@ -148,13 +148,19 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--project", required=True)
     parser.add_argument("--name", required=True)
+    parser.add_argument("--mosaic", type=float, default=1.0)
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--batch", type=int, default=0)
     args = parser.parse_args()
 
     from ultralytics import YOLO  # type: ignore
 
     is_seg = args.task == "instance-segmentation"
     weights_name = resolve_yolo_weights(args.model, args.task)
-    device, batch, use_amp = pick_device_and_batch()
+    device, auto_batch, use_amp = pick_device_and_batch()
+    batch = max(1, int(args.batch)) if int(args.batch) > 0 else auto_batch
+    imgsz = max(256, min(1280, int(args.imgsz)))
+    imgsz = ((imgsz + 16) // 32) * 32
     workers = 0 if platform.system() == "Windows" else 2
 
     emit(
@@ -163,6 +169,7 @@ def main() -> None:
             "weightsName": weights_name,
             "device": str(device),
             "batch": batch,
+            "imgsz": imgsz,
             "amp": use_amp,
         }
     )
@@ -230,11 +237,12 @@ def main() -> None:
         model.train(
             data=args.data,
             epochs=args.epochs,
-            imgsz=640,
+            imgsz=imgsz,
             batch=batch,
             device=device,
             amp=use_amp,
             workers=workers,
+            mosaic=max(0.0, min(1.0, float(args.mosaic))),
             project=args.project,
             name=args.name,
             exist_ok=True,

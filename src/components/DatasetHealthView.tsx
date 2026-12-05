@@ -256,6 +256,7 @@ export function DatasetHealthView({
                 <AuthImage
                   imageId={img.id}
                   alt={img.filename}
+                  variant="thumbnail"
                   className="w-full h-full object-cover"
                 />
               </div>

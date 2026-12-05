@@ -16,17 +16,105 @@ export interface PolygonPoint {
   y: number;
 }
 
+export type PreprocessingStepId =
+  | 'auto-orient'
+  | 'resize'
+  | 'auto-contrast'
+  | 'grayscale'
+  | 'static-crop'
+  | 'tile'
+  | 'isolate-objects'
+  | 'filter-null'
+  | 'modify-classes';
+
+export type AugmentationStepId =
+  | 'flip'
+  | 'rotate90'
+  | 'crop'
+  | 'rotation'
+  | 'shear'
+  | 'grayscale'
+  | 'hue'
+  | 'saturation'
+  | 'brightness'
+  | 'exposure'
+  | 'blur'
+  | 'noise'
+  | 'cutout'
+  | 'mosaic'
+  | 'bbox-flip'
+  | 'bbox-rotate90'
+  | 'bbox-crop'
+  | 'bbox-rotation'
+  | 'bbox-shear'
+  | 'bbox-brightness'
+  | 'bbox-exposure'
+  | 'bbox-blur'
+  | 'bbox-noise';
+
+export interface PreprocessingParams {
+  targetSize?: number;
+  targetWidth?: number;
+  targetHeight?: number;
+  resizeMode?: 'fill' | 'contain' | 'cover' | 'fit-reflect';
+  contrastMode?: 'stretch' | 'clahe';
+  cropXMin?: number;
+  cropXMax?: number;
+  cropYMin?: number;
+  cropYMax?: number;
+  tileRows?: number;
+  tileCols?: number;
+  isolatePaddingPct?: number;
+  omittedClasses?: string[];
+  remapClasses?: Record<string, string>;
+}
+
+export interface AugmentationParams {
+  level?: 'image' | 'bbox';
+  horizontal?: boolean;
+  vertical?: boolean;
+  flipVertical?: boolean;
+  clockwise?: boolean;
+  counterClockwise?: boolean;
+  upsideDown?: boolean;
+  minZoomPct?: number;
+  maxZoomPct?: number;
+  rotationDeg?: number;
+  shearXDeg?: number;
+  shearYDeg?: number;
+  grayscalePct?: number;
+  hueDeg?: number;
+  saturationPct?: number;
+  brightnessPct?: number;
+  brighten?: boolean;
+  darken?: boolean;
+  exposurePct?: number;
+  blurPx?: number;
+  noiseLevel?: number;
+  noisePct?: number;
+  cutoutCount?: number;
+  cutoutSizePct?: number;
+  mosaicProb?: number;
+}
+
 export interface PreprocessingStepConfig {
+  id?: PreprocessingStepId;
   step: string;
   detail: string;
   autoSelected: boolean;
+  enabled?: boolean;
+  params?: PreprocessingParams;
 }
 
 export interface AugmentationStepConfig {
+  id?: AugmentationStepId;
+  level?: 'image' | 'bbox';
   step: string;
   detail: string;
   reason: string;
   autoSelected: boolean;
+  enabled?: boolean;
+  params?: AugmentationParams;
 }
 
 export interface TrainingRun {
@@ -101,6 +189,7 @@ export interface DatasetImage {
   storageKey: string;
   storageBucket: string;
   storageBackend: string;
+  thumbnailKey?: string | null;
   status: 'unannotated' | 'todo' | 'approved' | 'rejected';
   split: 'train' | 'valid' | 'test';
   labeledBy: 'autodistill' | 'manual';

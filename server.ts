@@ -60,6 +60,7 @@ import {
 } from './src/server/runtimeConfig.ts';
 import {
   buildSmartPipelinePlan,
+  resolvePipelinePlan,
   runSmartTrainingPipeline,
   createDatasetZipStream,
   buildDataYaml,
@@ -70,6 +71,32 @@ sharp.cache(false);
 
 const PORT = Number(process.env.PORT || 3000);
 const UPLOAD_TEMP_ROOT = path.resolve(os.tmpdir(), 'detectanything-chunks');
+const THUMBNAIL_MAX_EDGE = 360;
+const inflightThumbnailJobs = new Map<string, Promise<Buffer>>();
+
+async function generateThumbnailWebp(fullBuffer: Buffer): Promise<{
+  buffer: Buffer;
+  orientedWidth: number;
+  orientedHeight: number;
+}> {
+  const rawMeta = await sharp(fullBuffer).metadata();
+  const swapOrientation = Boolean(rawMeta.orientation && rawMeta.orientation >= 5);
+  const orientedWidth =
+    (swapOrientation ? rawMeta.height : rawMeta.width) || 640;
+  const orientedHeight =
+    (swapOrientation ? rawMeta.width : rawMeta.height) || 640;
+
+  const buffer = await sharp(fullBuffer)
+    .rotate()
+    .resize(THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE, {
+      fit: 'inside',
+      withoutEnlargement: true,
+    })
+    .webp({ quality: 82 })
+    .toBuffer();
+
+  return { buffer, orientedWidth, orientedHeight };
+}
 
 const DEFAULT_PALETTE = [
   '#D4FF00',
@@ -170,11 +197,13 @@ async function ensureTablesIfConnected(): Promise<void> {
       storage_key text NOT NULL,
       storage_bucket text NOT NULL,
       storage_backend text NOT NULL,
+      thumbnail_key text,
       status text NOT NULL DEFAULT 'unannotated',
       split text NOT NULL DEFAULT 'train',
       labeled_by text NOT NULL DEFAULT 'manual',
       created_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE da_images ADD COLUMN IF NOT EXISTS thumbnail_key text;
     CREATE TABLE IF NOT EXISTS da_annotations (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
       image_id uuid NOT NULL REFERENCES da_images(id) ON DELETE CASCADE,
@@ -854,6 +883,11 @@ async function startServer() {
         .where(eq(images.projectId, proj.id));
       for (const img of projImages) {
         await deleteStorageObject(img.storageKey, img.storageBucket, img.storageBackend);
+        if (img.thumbnailKey) {
+          await deleteStorageObject(img.thumbnailKey, img.storageBucket, img.storageBackend).catch(
+            () => {}
+          );
+        }
       }
 
       await db.delete(projects).where(eq(projects.id, proj.id));
@@ -1017,9 +1051,21 @@ async function startServer() {
         }
 
         const fullBuffer = Buffer.concat(buffers);
-        const imageMeta = await sharp(fullBuffer).rotate().metadata();
-        const width = imageMeta.width || 640;
-        const height = imageMeta.height || 640;
+        let width = 640;
+        let height = 640;
+        let thumbBuffer: Buffer | null = null;
+        try {
+          const thumbResult = await generateThumbnailWebp(fullBuffer);
+          width = thumbResult.orientedWidth;
+          height = thumbResult.orientedHeight;
+          thumbBuffer = thumbResult.buffer;
+        } catch (thumbErr) {
+          console.warn('Thumbnail generation fallback:', thumbErr);
+          const fallbackMeta = await sharp(fullBuffer).metadata().catch(() => null);
+          const swap = Boolean(fallbackMeta?.orientation && fallbackMeta.orientation >= 5);
+          width = (swap ? fallbackMeta?.height : fallbackMeta?.width) || 640;
+          height = (swap ? fallbackMeta?.width : fallbackMeta?.height) || 640;
+        }
 
         const existingImages = await db
           .select({ id: images.id })
@@ -1033,6 +1079,22 @@ async function startServer() {
         const imageId = crypto.randomUUID();
         const storageKey = `projects/${meta.projectId}/raw/${imageId}_${meta.filename}`;
         const stored = await putStorageObject(storageKey, fullBuffer, meta.mimeType);
+
+        let thumbnailKey: string | null = null;
+        if (thumbBuffer) {
+          const targetThumbKey = `projects/${meta.projectId}/thumbnails/${imageId}.webp`;
+          const storedThumb = await putStorageObject(
+            targetThumbKey,
+            thumbBuffer,
+            'image/webp'
+          ).catch((err) => {
+            console.warn('Thumbnail upload warning:', err);
+            return null;
+          });
+          if (storedThumb) {
+            thumbnailKey = storedThumb.key;
+          }
+        }
 
         const [createdImage] = await db
           .insert(images)
@@ -1048,6 +1110,7 @@ async function startServer() {
             storageKey: stored.key,
             storageBucket: stored.bucket,
             storageBackend: stored.backend,
+            thumbnailKey,
             status: 'unannotated',
             split,
             labeledBy: 'manual',
@@ -1109,6 +1172,90 @@ async function startServer() {
     }
   });
 
+  app.get('/api/images/:imageId/thumbnail', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const imageId = String(req.params.imageId);
+      if (!isValidUuid(imageId)) {
+        res.status(400).json({ error: 'Invalid image ID' });
+        return;
+      }
+
+      const [img] = await db
+        .select()
+        .from(images)
+        .where(eq(images.id, imageId))
+        .limit(1);
+      if (!img) {
+        res.status(404).json({ error: 'Image not found' });
+        return;
+      }
+
+      const proj = await verifyProjectOwnership(img.projectId, req.user!.id);
+      if (!proj) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+
+      if (img.thumbnailKey) {
+        try {
+          const cachedThumb = await getStorageObject(
+            img.thumbnailKey,
+            img.storageBucket,
+            img.storageBackend
+          );
+          res.setHeader('Content-Type', 'image/webp');
+          res.setHeader('Cache-Control', 'private, max-age=86400');
+          res.send(cachedThumb);
+          return;
+        } catch {
+          // Thumbnail missing in storage; lazily regenerate below.
+        }
+      }
+
+      let job = inflightThumbnailJobs.get(imageId);
+      if (!job) {
+        job = (async () => {
+          const fullBuf = await getStorageObject(
+            img.storageKey,
+            img.storageBucket,
+            img.storageBackend
+          );
+          const { buffer, orientedWidth, orientedHeight } =
+            await generateThumbnailWebp(fullBuf);
+          const targetThumbKey = `projects/${img.projectId}/thumbnails/${img.id}.webp`;
+          const storedThumb = await putStorageObject(
+            targetThumbKey,
+            buffer,
+            'image/webp'
+          ).catch(() => null);
+          if (storedThumb) {
+            await db
+              .update(images)
+              .set({
+                thumbnailKey: storedThumb.key,
+                width: orientedWidth,
+                height: orientedHeight,
+              })
+              .where(eq(images.id, img.id))
+              .catch(() => {});
+          }
+          return buffer;
+        })().finally(() => {
+          inflightThumbnailJobs.delete(imageId);
+        });
+        inflightThumbnailJobs.set(imageId, job);
+      }
+
+      const thumbBuf = await job;
+      res.setHeader('Content-Type', 'image/webp');
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.send(thumbBuf);
+    } catch (err) {
+      console.error('Serve image thumbnail error:', err);
+      res.status(404).json({ error: 'Image thumbnail could not be loaded from storage' });
+    }
+  });
+
   app.delete('/api/images/:imageId', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const imageId = String(req.params.imageId);
@@ -1134,6 +1281,11 @@ async function startServer() {
       }
 
       await deleteStorageObject(img.storageKey, img.storageBucket, img.storageBackend);
+      if (img.thumbnailKey) {
+        await deleteStorageObject(img.thumbnailKey, img.storageBucket, img.storageBackend).catch(
+          () => {}
+        );
+      }
       await db.delete(images).where(eq(images.id, img.id));
       res.json({ ok: true });
     } catch (err) {
@@ -1694,20 +1846,68 @@ async function startServer() {
         const medianWidth = widths[Math.floor(widths.length / 2)] || 640;
         const medianHeight = heights[Math.floor(heights.length / 2)] || 640;
 
-        const plan = buildSmartPipelinePlan({
+        const plan = resolvePipelinePlan({
           imageCount: usableImages.length,
           medianWidth,
           medianHeight,
           taskType: proj.taskType,
+          preprocessingOverride: req.body?.preprocessing,
+          augmentationOverride: req.body?.augmentation,
+          multiplierOverride: req.body?.multiplier,
         });
 
-        const trainCount = usableImages.filter((i) => i.split === 'train').length;
-        const validCount = usableImages.filter((i) => i.split === 'valid').length;
-        const testCount = usableImages.filter((i) => i.split === 'test').length;
+        // Compute effective split counts factoring Filter Null and Tile if enabled
+        const filterNullEnabled = plan.preprocessing.some(
+          (p) => p.id === 'filter-null' && p.enabled !== false
+        );
+        const tilePrep = plan.preprocessing.find(
+          (p) => p.id === 'tile' && p.enabled !== false
+        );
+        const tileFactor = tilePrep
+          ? Math.max(1, Number(tilePrep.params?.tileRows ?? 2)) *
+            Math.max(1, Number(tilePrep.params?.tileCols ?? 2))
+          : 1;
+
+        let filteredImages = usableImages;
+        if (filterNullEnabled) {
+          const projAnns = await db
+            .select({ imageId: annotations.imageId })
+            .from(annotations)
+            .where(eq(annotations.projectId, proj.id));
+          const annotatedSet = new Set(projAnns.map((a) => a.imageId));
+          filteredImages = usableImages.filter((i) => annotatedSet.has(i.id));
+          if (filteredImages.length === 0) {
+            res.status(400).json({
+              error: 'Filter Null removed all images because none have annotations yet.',
+            });
+            return;
+          }
+        }
+
+        const trainCount = filteredImages.filter((i) => i.split === 'train').length * tileFactor;
+        const validCount = filteredImages.filter((i) => i.split === 'valid').length * tileFactor;
+        const testCount = filteredImages.filter((i) => i.split === 'test').length * tileFactor;
         const totalAugmentedImages =
           trainCount * plan.multiplier + validCount + testCount;
 
-        const versionLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+        const requestedName =
+          typeof req.body?.versionName === 'string' && req.body.versionName.trim()
+            ? req.body.versionName.trim().slice(0, 64)
+            : '';
+        const versionLabel =
+          requestedName || new Date().toISOString().slice(0, 16).replace('T', ' ');
+
+        const batchRaw = Number(req.body?.batchSize);
+        const batchSize =
+          Number.isFinite(batchRaw) && batchRaw > 0
+            ? Math.max(1, Math.min(64, Math.round(batchRaw)))
+            : 0;
+        const imgszRaw = Number(req.body?.imgsz);
+        const imgsz =
+          Number.isFinite(imgszRaw) && imgszRaw >= 256
+            ? Math.max(256, Math.min(1280, Math.round(imgszRaw)))
+            : undefined;
+
         const [version] = await db
           .insert(datasetVersions)
           .values({
@@ -1742,6 +1942,8 @@ async function startServer() {
           projectId: proj.id,
           versionId: version.id,
           runId: run.id,
+          imgsz,
+          batchSize,
         });
 
         res.status(201).json({ version, trainingRun: run });

@@ -47,6 +47,7 @@ export function AnnotateView({
   const [activeTab, setActiveTab] = useState<'all' | 'todo' | 'approved' | 'rejected'>('all');
   const [bulkLoading, setBulkLoading] = useState(false);
   const [showAddDatasetModal, setShowAddDatasetModal] = useState(false);
+  const [thumbDims, setThumbDims] = useState<Record<string, { w: number; h: number }>>({});
 
   const isSegmentation =
     project.taskType === 'instance-segmentation' &&
@@ -582,6 +583,11 @@ export function AnnotateView({
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3.5">
             {filteredImages.map((img) => {
               const imgAnns = annsByImage.get(img.id) || [];
+              const dims = thumbDims[img.id] || {
+                w: Math.max(1, img.width || 1),
+                h: Math.max(1, img.height || 1),
+              };
+              const isLandscape = dims.w >= dims.h;
               return (
                 <button
                   key={img.id}
@@ -589,58 +595,81 @@ export function AnnotateView({
                   onClick={() => onOpenEditor(img.id)}
                   className="group text-left rounded-lg border border-slate-200 overflow-hidden hover:border-[#6927FF] transition-colors bg-white cursor-pointer"
                 >
-                  <div className="aspect-square relative bg-slate-900 overflow-hidden">
-                    <AuthImage
-                      imageId={img.id}
-                      alt={img.filename}
-                      className="w-full h-full object-cover"
-                    />
-                    {/* Real Annotation Overlay */}
-                    {imgAnns.length > 0 && (
-                      <svg
-                        viewBox="0 0 1 1"
-                        preserveAspectRatio="none"
-                        className="absolute inset-0 w-full h-full pointer-events-none"
+                  <div className="aspect-square relative bg-slate-950 overflow-hidden">
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <div
+                        className="relative"
+                        style={{
+                          aspectRatio: `${dims.w} / ${dims.h}`,
+                          width: isLandscape ? '100%' : 'auto',
+                          height: isLandscape ? 'auto' : '100%',
+                          maxWidth: '100%',
+                          maxHeight: '100%',
+                        }}
                       >
-                        {imgAnns.map((ann) => {
-                          const clsColor =
-                            project.classes.find((c) => c.name === ann.className)
-                              ?.color || '#D4FF00';
-                          if (
-                            ann.type === 'polygon' &&
-                            ann.points &&
-                            ann.points.length >= 3
-                          ) {
-                            const pts = ann.points
-                              .map((p) => `${p.x},${p.y}`)
-                              .join(' ');
-                            return (
-                              <polygon
-                                key={ann.id}
-                                points={pts}
-                                fill={clsColor}
-                                fillOpacity={0.42}
-                                stroke={clsColor}
-                                strokeWidth={0.012}
-                              />
-                            );
+                        <AuthImage
+                          imageId={img.id}
+                          alt={img.filename}
+                          variant="thumbnail"
+                          onDimensionsLoad={(nw, nh) =>
+                            setThumbDims((prev) =>
+                              prev[img.id]?.w === nw && prev[img.id]?.h === nh
+                                ? prev
+                                : { ...prev, [img.id]: { w: nw, h: nh } }
+                            )
                           }
-                          return (
-                            <rect
-                              key={ann.id}
-                              x={ann.x}
-                              y={ann.y}
-                              width={ann.w}
-                              height={ann.h}
-                              fill={clsColor}
-                              fillOpacity={0.22}
-                              stroke={clsColor}
-                              strokeWidth={0.014}
-                            />
-                          );
-                        })}
-                      </svg>
-                    )}
+                          className="w-full h-full object-fill block"
+                        />
+                        {/* Real Annotation Overlay aligned 1:1 with image frame */}
+                        {imgAnns.length > 0 && (
+                          <svg
+                            viewBox="0 0 1 1"
+                            preserveAspectRatio="none"
+                            className="absolute inset-0 w-full h-full pointer-events-none"
+                          >
+                            {imgAnns.map((ann) => {
+                              const clsColor =
+                                project.classes.find((c) => c.name === ann.className)
+                                  ?.color || '#D4FF00';
+                              if (
+                                ann.type === 'polygon' &&
+                                ann.points &&
+                                ann.points.length >= 3
+                              ) {
+                                const pts = ann.points
+                                  .map((p) => `${p.x},${p.y}`)
+                                  .join(' ');
+                                return (
+                                  <polygon
+                                    key={ann.id}
+                                    points={pts}
+                                    fill={clsColor}
+                                    fillOpacity={0.42}
+                                    stroke={clsColor}
+                                    strokeWidth={1.6}
+                                    vectorEffect="non-scaling-stroke"
+                                  />
+                                );
+                              }
+                              return (
+                                <rect
+                                  key={ann.id}
+                                  x={ann.x}
+                                  y={ann.y}
+                                  width={ann.w}
+                                  height={ann.h}
+                                  fill={clsColor}
+                                  fillOpacity={0.22}
+                                  stroke={clsColor}
+                                  strokeWidth={1.8}
+                                  vectorEffect="non-scaling-stroke"
+                                />
+                              );
+                            })}
+                          </svg>
+                        )}
+                      </div>
+                    </div>
 
                     {/* Subtle corner status tag */}
                     <span

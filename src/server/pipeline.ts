@@ -16,7 +16,9 @@ import {
   trainingRuns,
   trainingEpochs,
   type PreprocessingStepConfig,
+  type PreprocessingStepId,
   type AugmentationStepConfig,
+  type AugmentationStepId,
   type PolygonPoint,
 } from '../db/schema.ts';
 import { getStorageObject, putStorageObject } from './storage.ts';
@@ -29,6 +31,176 @@ const WEIGHTS_CACHE_ROOT = path.resolve(os.tmpdir(), 'detectanything-weights-cac
 const TRAIN_WORKER_PATH = path.resolve(process.cwd(), 'python/train_yolo_worker.py');
 const INFER_WORKER_PATH = path.resolve(process.cwd(), 'python/yolo_infer_worker.py');
 
+const PREPROCESSING_VALID_IDS = new Set<PreprocessingStepId>([
+  'auto-orient',
+  'resize',
+  'auto-contrast',
+  'grayscale',
+  'static-crop',
+  'tile',
+  'isolate-objects',
+  'filter-null',
+  'modify-classes',
+]);
+
+const AUGMENTATION_VALID_IDS = new Set<AugmentationStepId>([
+  'flip',
+  'rotate90',
+  'crop',
+  'rotation',
+  'shear',
+  'grayscale',
+  'hue',
+  'saturation',
+  'brightness',
+  'exposure',
+  'blur',
+  'noise',
+  'cutout',
+  'mosaic',
+  'bbox-flip',
+  'bbox-rotate90',
+  'bbox-crop',
+  'bbox-rotation',
+  'bbox-shear',
+  'bbox-brightness',
+  'bbox-exposure',
+  'bbox-blur',
+  'bbox-noise',
+]);
+
+function clampNum(v: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function buildPrepDetail(step: PreprocessingStepConfig): string {
+  const p = step.params || {};
+  switch (step.id) {
+    case 'auto-orient':
+      return 'Standardize EXIF orientation metadata';
+    case 'resize': {
+      const w = Number(p.targetWidth || p.targetSize || 640);
+      const h = Number(p.targetHeight || p.targetSize || 640);
+      const modeLabel =
+        p.resizeMode === 'contain'
+          ? 'Fit within (Letterbox)'
+          : p.resizeMode === 'cover'
+          ? 'Fill (Center Crop)'
+          : p.resizeMode === 'fit-reflect'
+          ? 'Fit (Reflect Edges)'
+          : 'Stretch to';
+      return `${modeLabel} ${w}×${h}`;
+    }
+    case 'auto-contrast':
+      return p.contrastMode === 'clahe'
+        ? 'Adaptive local histogram equalization (CLAHE)'
+        : 'Contrast stretching normalization';
+    case 'grayscale':
+      return 'Convert RGB frames to single-channel grayscale';
+    case 'static-crop':
+      return `Crop X: ${Number(p.cropXMin ?? 5)}%–${Number(p.cropXMax ?? 95)}%, Y: ${Number(p.cropYMin ?? 5)}%–${Number(p.cropYMax ?? 95)}%`;
+    case 'tile': {
+      const rows = Number(p.tileRows ?? 2);
+      const cols = Number(p.tileCols ?? 2);
+      return `${rows} rows × ${cols} columns (${rows * cols} tiles per image)`;
+    }
+    case 'isolate-objects':
+      return `Crop object regions with ${Number(p.isolatePaddingPct ?? 12)}% padding`;
+    case 'filter-null':
+      return 'Exclude unannotated null frames from snapshot';
+    case 'modify-classes': {
+      const omit = (p.omittedClasses || []).length;
+      const remap = Object.keys(p.remapClasses || {}).length;
+      if (omit === 0 && remap === 0) return 'Keep all project classes';
+      const parts: string[] = [];
+      if (omit > 0) parts.push(`${omit} omitted`);
+      if (remap > 0) parts.push(`${remap} remapped`);
+      return parts.join(', ');
+    }
+    default:
+      return step.detail || 'Custom preprocessing step';
+  }
+}
+
+function buildAugDetail(step: AugmentationStepConfig): string {
+  const p = step.params || {};
+  switch (step.id) {
+    case 'flip':
+    case 'bbox-flip': {
+      const h = p.horizontal !== false;
+      const v = Boolean(p.vertical ?? p.flipVertical);
+      if (h && v) return 'Horizontal & Vertical';
+      if (v) return 'Vertical';
+      return 'Horizontal';
+    }
+    case 'rotate90':
+    case 'bbox-rotate90': {
+      const dirs: string[] = [];
+      if (p.clockwise !== false) dirs.push('CW');
+      if (p.counterClockwise !== false) dirs.push('CCW');
+      if (p.upsideDown) dirs.push('180°');
+      return dirs.length > 0 ? dirs.join(', ') : 'Clockwise';
+    }
+    case 'crop':
+    case 'bbox-crop':
+      return `${Number(p.minZoomPct ?? 0)}% Minimum Zoom, ${Number(p.maxZoomPct ?? 20)}% Maximum Zoom`;
+    case 'rotation':
+    case 'bbox-rotation': {
+      const deg = Number(p.rotationDeg ?? 15);
+      return `Between -${deg}° and +${deg}°`;
+    }
+    case 'shear':
+    case 'bbox-shear':
+      return `±${Number(p.shearXDeg ?? 10)}° Horizontal, ±${Number(p.shearYDeg ?? 10)}° Vertical`;
+    case 'grayscale':
+      return `Apply to ${Number(p.grayscalePct ?? 20)}% of training images`;
+    case 'hue': {
+      const deg = Number(p.hueDeg ?? 15);
+      return `Between -${deg}° and +${deg}°`;
+    }
+    case 'saturation': {
+      const pct = Number(p.saturationPct ?? 25);
+      return `Between -${pct}% and +${pct}%`;
+    }
+    case 'brightness':
+    case 'bbox-brightness': {
+      const pct = Number(p.brightnessPct ?? 15);
+      const b = p.brighten !== false;
+      const d = p.darken !== false;
+      if (b && d) return `Between -${pct}% and +${pct}%`;
+      if (b) return `Brighten up to +${pct}%`;
+      if (d) return `Darken up to -${pct}%`;
+      return `Between -${pct}% and +${pct}%`;
+    }
+    case 'exposure':
+    case 'bbox-exposure': {
+      const pct = Number(p.exposurePct ?? 15);
+      const b = p.brighten !== false;
+      const d = p.darken !== false;
+      if (b && d) return `Between -${pct}% and +${pct}%`;
+      if (b) return `Brighten up to +${pct}%`;
+      if (d) return `Darken up to -${pct}%`;
+      return `Between -${pct}% and +${pct}%`;
+    }
+    case 'blur':
+    case 'bbox-blur':
+      return `Up to ${Number(p.blurPx ?? 1.5).toFixed(1)} px`;
+    case 'noise':
+    case 'bbox-noise': {
+      const pct = p.noisePct ?? Number(((p.noiseLevel ?? 1) * 0.5).toFixed(1));
+      return `Up to ${pct}% of pixels`;
+    }
+    case 'cutout':
+      return `${Number(p.cutoutCount ?? 3)} boxes, ${Number(p.cutoutSizePct ?? 10)}% size each`;
+    case 'mosaic':
+      return `4-image multi-scale collage (${Number(p.mosaicProb ?? 100)}%)`;
+    default:
+      return step.detail || 'Custom augmentation';
+  }
+}
+
 export function buildSmartPipelinePlan(params: {
   imageCount: number;
   medianWidth: number;
@@ -40,65 +212,387 @@ export function buildSmartPipelinePlan(params: {
   multiplier: number;
 } {
   const { imageCount, medianWidth, medianHeight, taskType } = params;
-  const targetSize = 640;
+  const w = medianWidth || 640;
+  const h = medianHeight || 640;
+  const aspect = w / Math.max(1, h);
+  const autoResizeMode: 'fill' | 'contain' =
+    aspect < 0.72 || aspect > 1.4 ? 'contain' : 'fill';
 
   const preprocessing: PreprocessingStepConfig[] = [
     {
+      id: 'auto-orient',
       step: 'Auto-Orient',
-      detail: 'Normalize EXIF orientation metadata across all uploaded frames',
+      detail: 'Standardize EXIF orientation metadata',
       autoSelected: true,
+      enabled: true,
+      params: {},
     },
     {
-      step: 'Smart Resize',
-      detail: `Resize from ${medianWidth || 640}×${medianHeight || 640} to ${targetSize}×${targetSize} YOLO tensor`,
+      id: 'resize',
+      step: 'Resize',
+      detail: `${autoResizeMode === 'contain' ? 'Fit within (Letterbox)' : 'Stretch to'} 640×640`,
       autoSelected: true,
+      enabled: true,
+      params: {
+        targetSize: 640,
+        targetWidth: 640,
+        targetHeight: 640,
+        resizeMode: autoResizeMode,
+      },
     },
     {
-      step: 'Auto-Contrast Normalization',
-      detail: 'Adaptive tonal normalization for consistent YOLO feature extraction',
+      id: 'auto-contrast',
+      step: 'Auto-Adjust Contrast',
+      detail: 'Contrast stretching normalization',
       autoSelected: true,
+      enabled: true,
+      params: {
+        contrastMode: 'stretch',
+      },
     },
   ];
 
   const multiplier = imageCount < 40 ? 3 : 2;
+
   const augmentation: AugmentationStepConfig[] = [
     {
+      id: 'flip',
+      level: 'image',
       step: 'Flip',
-      detail: 'Horizontal mirror',
+      detail: 'Horizontal',
       reason: 'Auto-enabled for viewpoint invariance',
       autoSelected: true,
+      enabled: true,
+      params: {
+        level: 'image',
+        horizontal: true,
+        vertical: false,
+        flipVertical: false,
+      },
     },
     {
+      id: 'rotation',
+      level: 'image',
       step: 'Rotation',
       detail: 'Between -15° and +15°',
       reason: 'Auto-enabled for natural camera tilt resilience',
       autoSelected: true,
+      enabled: true,
+      params: {
+        level: 'image',
+        rotationDeg: 15,
+      },
     },
     {
+      id: 'brightness',
+      level: 'image',
       step: 'Brightness',
       detail: 'Between -15% and +15%',
       reason: 'Auto-enabled for ambient lighting variation',
       autoSelected: true,
+      enabled: true,
+      params: {
+        level: 'image',
+        brightnessPct: 15,
+        brighten: true,
+        darken: true,
+      },
     },
     {
+      id: 'noise',
+      level: 'image',
       step: 'Noise',
-      detail: 'Up to 0.1% of pixels',
+      detail: 'Up to 0.5% of pixels',
       reason:
         imageCount < 30
           ? 'Auto-enabled to prevent overfitting on compact dataset'
           : 'Auto-enabled for sensor grain robustness',
       autoSelected: true,
+      enabled: true,
+      params: {
+        level: 'image',
+        noiseLevel: 1,
+        noisePct: 0.5,
+      },
     },
   ];
 
   if (taskType === 'object-detection' && imageCount >= 4) {
     augmentation.push({
-      step: 'Mosaic & Cutout',
-      detail: 'Smart multi-scale framing',
+      id: 'mosaic',
+      level: 'image',
+      step: 'Mosaic',
+      detail: '4-image multi-scale collage (100%)',
       reason: 'Auto-enabled for small-object YOLO detection recall',
       autoSelected: true,
+      enabled: true,
+      params: {
+        level: 'image',
+        mosaicProb: 100,
+      },
     });
   }
+
+  return { preprocessing, augmentation, multiplier };
+}
+
+function sanitizePrepStep(raw: Partial<PreprocessingStepConfig>): PreprocessingStepConfig | null {
+  const id = raw.id as PreprocessingStepId | undefined;
+  if (!id || !PREPROCESSING_VALID_IDS.has(id)) return null;
+
+  const p = raw.params || {};
+  const enabled = raw.enabled !== false;
+  const stepNames: Record<PreprocessingStepId, string> = {
+    'auto-orient': 'Auto-Orient',
+    resize: 'Resize',
+    'auto-contrast': 'Auto-Adjust Contrast',
+    grayscale: 'Grayscale',
+    'static-crop': 'Static Crop',
+    tile: 'Tile',
+    'isolate-objects': 'Isolate Objects',
+    'filter-null': 'Filter Null',
+    'modify-classes': 'Modify Classes',
+  };
+
+  let sanitizedParams: PreprocessingStepConfig['params'] = {};
+  if (id === 'resize') {
+    const w = Math.round(clampNum(p.targetWidth ?? p.targetSize, 256, 1280, 640));
+    const h = Math.round(clampNum(p.targetHeight ?? p.targetSize, 256, 1280, w));
+    const mode =
+      p.resizeMode === 'contain' || p.resizeMode === 'cover' || p.resizeMode === 'fit-reflect'
+        ? p.resizeMode
+        : 'fill';
+    sanitizedParams = {
+      targetSize: Math.max(w, h),
+      targetWidth: w,
+      targetHeight: h,
+      resizeMode: mode,
+    };
+  } else if (id === 'auto-contrast') {
+    sanitizedParams = {
+      contrastMode: p.contrastMode === 'clahe' ? 'clahe' : 'stretch',
+    };
+  } else if (id === 'static-crop') {
+    const x1 = Math.round(clampNum(p.cropXMin, 0, 90, 5));
+    const x2 = Math.round(clampNum(p.cropXMax, x1 + 10, 100, 95));
+    const y1 = Math.round(clampNum(p.cropYMin, 0, 90, 5));
+    const y2 = Math.round(clampNum(p.cropYMax, y1 + 10, 100, 95));
+    sanitizedParams = { cropXMin: x1, cropXMax: x2, cropYMin: y1, cropYMax: y2 };
+  } else if (id === 'tile') {
+    sanitizedParams = {
+      tileRows: Math.round(clampNum(p.tileRows, 1, 4, 2)),
+      tileCols: Math.round(clampNum(p.tileCols, 1, 4, 2)),
+    };
+  } else if (id === 'isolate-objects') {
+    sanitizedParams = {
+      isolatePaddingPct: Math.round(clampNum(p.isolatePaddingPct, 0, 50, 12)),
+    };
+  } else if (id === 'modify-classes') {
+    sanitizedParams = {
+      omittedClasses: Array.isArray(p.omittedClasses)
+        ? p.omittedClasses.map(String).filter(Boolean)
+        : [],
+      remapClasses:
+        p.remapClasses && typeof p.remapClasses === 'object'
+          ? Object.fromEntries(
+              Object.entries(p.remapClasses)
+                .map(([k, v]) => [String(k), String(v).trim()])
+                .filter(([k, v]) => k && v && k !== v)
+            )
+          : {},
+    };
+  }
+
+  const out: PreprocessingStepConfig = {
+    id,
+    step: stepNames[id],
+    detail: '',
+    autoSelected: Boolean(raw.autoSelected),
+    enabled,
+    params: sanitizedParams,
+  };
+  out.detail = buildPrepDetail(out);
+  return out;
+}
+
+function sanitizeAugStep(raw: Partial<AugmentationStepConfig>): AugmentationStepConfig | null {
+  const id = raw.id as AugmentationStepId | undefined;
+  if (!id || !AUGMENTATION_VALID_IDS.has(id)) return null;
+
+  const p = raw.params || {};
+  const enabled = raw.enabled !== false;
+  const level: 'image' | 'bbox' = id.startsWith('bbox-') ? 'bbox' : 'image';
+
+  const stepNames: Record<AugmentationStepId, string> = {
+    flip: 'Flip',
+    rotate90: '90° Rotate',
+    crop: 'Crop',
+    rotation: 'Rotation',
+    shear: 'Shear',
+    grayscale: 'Grayscale',
+    hue: 'Hue',
+    saturation: 'Saturation',
+    brightness: 'Brightness',
+    exposure: 'Exposure',
+    blur: 'Blur',
+    noise: 'Noise',
+    cutout: 'Cutout',
+    mosaic: 'Mosaic',
+    'bbox-flip': 'BBox Flip',
+    'bbox-rotate90': 'BBox 90° Rotate',
+    'bbox-crop': 'BBox Crop',
+    'bbox-rotation': 'BBox Rotation',
+    'bbox-shear': 'BBox Shear',
+    'bbox-brightness': 'BBox Brightness',
+    'bbox-exposure': 'BBox Exposure',
+    'bbox-blur': 'BBox Blur',
+    'bbox-noise': 'BBox Noise',
+  };
+
+  let sanitizedParams: AugmentationStepConfig['params'] = { level };
+  if (id === 'flip' || id === 'bbox-flip') {
+    const horizontal = p.horizontal !== false;
+    const vertical = Boolean(p.vertical ?? p.flipVertical);
+    sanitizedParams = {
+      level,
+      horizontal: horizontal || !vertical ? horizontal : false,
+      vertical,
+      flipVertical: vertical,
+    };
+  } else if (id === 'rotate90' || id === 'bbox-rotate90') {
+    const cw = p.clockwise !== false;
+    const ccw = p.counterClockwise !== false;
+    const up = Boolean(p.upsideDown);
+    sanitizedParams = {
+      level,
+      clockwise: cw || ccw || up ? cw : true,
+      counterClockwise: ccw,
+      upsideDown: up,
+    };
+  } else if (id === 'crop' || id === 'bbox-crop') {
+    const minZoomPct = Math.round(clampNum(p.minZoomPct, 0, 40, 0));
+    const maxZoomPct = Math.round(clampNum(p.maxZoomPct, Math.max(5, minZoomPct), 60, 20));
+    sanitizedParams = { level, minZoomPct, maxZoomPct };
+  } else if (id === 'rotation' || id === 'bbox-rotation') {
+    sanitizedParams = { level, rotationDeg: Math.round(clampNum(p.rotationDeg, 1, 45, 15)) };
+  } else if (id === 'shear' || id === 'bbox-shear') {
+    sanitizedParams = {
+      level,
+      shearXDeg: Math.round(clampNum(p.shearXDeg, 0, 30, 10)),
+      shearYDeg: Math.round(clampNum(p.shearYDeg, 0, 30, 10)),
+    };
+  } else if (id === 'grayscale') {
+    sanitizedParams = { level, grayscalePct: Math.round(clampNum(p.grayscalePct, 5, 100, 20)) };
+  } else if (id === 'hue') {
+    sanitizedParams = { level, hueDeg: Math.round(clampNum(p.hueDeg, 1, 45, 15)) };
+  } else if (id === 'saturation') {
+    sanitizedParams = { level, saturationPct: Math.round(clampNum(p.saturationPct, 5, 80, 25)) };
+  } else if (id === 'brightness' || id === 'bbox-brightness') {
+    const brighten = p.brighten !== false;
+    const darken = p.darken !== false;
+    sanitizedParams = {
+      level,
+      brightnessPct: Math.round(clampNum(p.brightnessPct, 1, 99, 15)),
+      brighten: brighten || darken ? brighten : true,
+      darken,
+    };
+  } else if (id === 'exposure' || id === 'bbox-exposure') {
+    const brighten = p.brighten !== false;
+    const darken = p.darken !== false;
+    sanitizedParams = {
+      level,
+      exposurePct: Math.round(clampNum(p.exposurePct, 1, 60, 15)),
+      brighten: brighten || darken ? brighten : true,
+      darken,
+    };
+  } else if (id === 'blur' || id === 'bbox-blur') {
+    sanitizedParams = { level, blurPx: Number(clampNum(p.blurPx, 0.5, 10, 1.5).toFixed(1)) };
+  } else if (id === 'noise' || id === 'bbox-noise') {
+    const pct = Number(
+      clampNum(p.noisePct ?? (p.noiseLevel ? Number(p.noiseLevel) * 0.5 : 0.5), 0.1, 10, 0.5).toFixed(1)
+    );
+    sanitizedParams = {
+      level,
+      noisePct: pct,
+      noiseLevel: Math.max(1, Math.min(5, Math.round(pct * 2))),
+    };
+  } else if (id === 'cutout') {
+    sanitizedParams = {
+      level,
+      cutoutCount: Math.round(clampNum(p.cutoutCount, 1, 10, 3)),
+      cutoutSizePct: Math.round(clampNum(p.cutoutSizePct, 2, 35, 10)),
+    };
+  } else if (id === 'mosaic') {
+    sanitizedParams = {
+      level,
+      mosaicProb: Math.round(clampNum(p.mosaicProb, 10, 100, 100)),
+    };
+  }
+
+  const out: AugmentationStepConfig = {
+    id,
+    level,
+    step: stepNames[id],
+    detail: '',
+    reason: raw.reason || (raw.autoSelected ? 'Smart auto-tuned' : 'Configured manually'),
+    autoSelected: Boolean(raw.autoSelected),
+    enabled,
+    params: sanitizedParams,
+  };
+  out.detail = buildAugDetail(out);
+  return out;
+}
+
+export function resolvePipelinePlan(params: {
+  imageCount: number;
+  medianWidth: number;
+  medianHeight: number;
+  taskType: string;
+  preprocessingOverride?: unknown;
+  augmentationOverride?: unknown;
+  multiplierOverride?: unknown;
+}): {
+  preprocessing: PreprocessingStepConfig[];
+  augmentation: AugmentationStepConfig[];
+  multiplier: number;
+} {
+  const defaults = buildSmartPipelinePlan(params);
+
+  let preprocessing = defaults.preprocessing;
+  if (Array.isArray(params.preprocessingOverride)) {
+    const dedup = new Set<PreprocessingStepId>();
+    const list: PreprocessingStepConfig[] = [];
+    for (const raw of params.preprocessingOverride as Array<Partial<PreprocessingStepConfig>>) {
+      const cleaned = sanitizePrepStep(raw);
+      if (cleaned && cleaned.id && !dedup.has(cleaned.id)) {
+        dedup.add(cleaned.id);
+        list.push(cleaned);
+      }
+    }
+    preprocessing = list;
+  }
+
+  let augmentation = defaults.augmentation;
+  if (Array.isArray(params.augmentationOverride)) {
+    const dedup = new Set<AugmentationStepId>();
+    const list: AugmentationStepConfig[] = [];
+    for (const raw of params.augmentationOverride as Array<Partial<AugmentationStepConfig>>) {
+      const cleaned = sanitizeAugStep(raw);
+      if (cleaned && cleaned.id && !dedup.has(cleaned.id)) {
+        dedup.add(cleaned.id);
+        list.push(cleaned);
+      }
+    }
+    augmentation = list;
+  }
+
+  const anyAugEnabled = augmentation.some((a) => a.enabled !== false);
+  const rawMult = Number(params.multiplierOverride);
+  const multiplier = !anyAugEnabled
+    ? 1
+    : Number.isFinite(rawMult)
+    ? Math.max(1, Math.min(5, Math.round(rawMult)))
+    : defaults.multiplier;
 
   return { preprocessing, augmentation, multiplier };
 }
@@ -167,6 +661,9 @@ async function runRealYoloTraining(params: {
   totalEpochs: number;
   runsDir: string;
   runId: string;
+  mosaic?: number;
+  imgsz?: number;
+  batch?: number;
 }): Promise<{ bestWeightsPath: string }> {
   const {
     pythonBin,
@@ -176,6 +673,9 @@ async function runRealYoloTraining(params: {
     totalEpochs,
     runsDir,
     runId,
+    mosaic = 1.0,
+    imgsz = 640,
+    batch = 0,
   } = params;
 
   return new Promise((resolve, reject) => {
@@ -195,6 +695,12 @@ async function runRealYoloTraining(params: {
         runsDir,
         '--name',
         'exp',
+        '--mosaic',
+        String(mosaic),
+        '--imgsz',
+        String(imgsz),
+        '--batch',
+        String(batch),
       ],
       {
         cwd: process.cwd(),
@@ -283,7 +789,6 @@ async function runRealYoloTraining(params: {
           const summaryRows = ev.epochs;
           dbWriteChain = dbWriteChain
             .then(async () => {
-              // Replace with authoritative Ultralytics results.csv rows if any epoch was missing or had empty metrics
               const existing = await db
                 .select()
                 .from(trainingEpochs)
@@ -358,6 +863,8 @@ export async function runSmartTrainingPipeline(params: {
   projectId: string;
   versionId: string;
   runId: string;
+  imgsz?: number;
+  batchSize?: number;
 }): Promise<void> {
   const { projectId, versionId, runId } = params;
   const localJobDir = path.resolve(TRAIN_TEMP_ROOT, runId);
@@ -391,7 +898,6 @@ export async function runSmartTrainingPipeline(params: {
       .from(annotations)
       .where(eq(annotations.projectId, projectId));
 
-    // Phase 1: Real Sharp Preprocessing + Augmentation stored to RustFS & local YOLO tree
     await db
       .update(trainingRuns)
       .set({ status: 'preprocessing' })
@@ -405,117 +911,506 @@ export async function runSmartTrainingPipeline(params: {
     }
     await fs.mkdir(runsRoot, { recursive: true });
 
-    const annsByImage = new Map<string, typeof projectAnnotations>();
+    type MutableAnn = (typeof projectAnnotations)[number];
+    const annsByImage = new Map<string, MutableAnn[]>();
     for (const ann of projectAnnotations) {
       const list = annsByImage.get(ann.imageId) || [];
       list.push(ann);
       annsByImage.set(ann.imageId, list);
     }
 
+    const prepConfigs = Array.isArray(version.preprocessingConfig)
+      ? version.preprocessingConfig
+      : [];
+    const augConfigs = Array.isArray(version.augmentationConfig)
+      ? version.augmentationConfig
+      : [];
+
+    const findPrep = (id: PreprocessingStepId) =>
+      prepConfigs.find((p) => p.id === id && p.enabled !== false);
+
+    const orientStep = findPrep('auto-orient');
+    const resizeStep = findPrep('resize');
+    const contrastStep = findPrep('auto-contrast');
+    const grayscaleStep = findPrep('grayscale');
+    const staticCropStep = findPrep('static-crop');
+    const tileStep = findPrep('tile');
+    const isolateStep = findPrep('isolate-objects');
+    const filterNullStep = findPrep('filter-null');
+    const modifyClassesStep = findPrep('modify-classes');
+
+    const orientEnabled = Boolean(orientStep);
+    const resizeEnabled = Boolean(resizeStep);
+    const targetW = Number(resizeStep?.params?.targetWidth ?? resizeStep?.params?.targetSize ?? 640);
+    const targetH = Number(resizeStep?.params?.targetHeight ?? resizeStep?.params?.targetSize ?? targetW);
+    const resizeMode = resizeStep?.params?.resizeMode || 'fill';
+    const contrastMode = contrastStep
+      ? contrastStep.params?.contrastMode === 'clahe'
+        ? 'clahe'
+        : 'stretch'
+      : null;
+    const grayscaleEnabled = Boolean(grayscaleStep);
+
+    // Effective classes (respecting modify-classes)
+    const omittedSet = new Set(modifyClassesStep?.params?.omittedClasses || []);
+    const remapMap = modifyClassesStep?.params?.remapClasses || {};
+    const effectiveClasses: Array<{ name: string }> = [];
+    const effectiveClassIdx = new Map<string, number>();
+    for (const cls of project.classes) {
+      if (omittedSet.has(cls.name)) continue;
+      const mappedName = remapMap[cls.name] || cls.name;
+      if (!effectiveClassIdx.has(mappedName)) {
+        effectiveClassIdx.set(mappedName, effectiveClasses.length);
+        effectiveClasses.push({ name: mappedName });
+      }
+    }
+    if (effectiveClasses.length === 0) {
+      for (const cls of project.classes) {
+        if (!effectiveClassIdx.has(cls.name)) {
+          effectiveClassIdx.set(cls.name, effectiveClasses.length);
+          effectiveClasses.push({ name: cls.name });
+        }
+      }
+    }
+
+    const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+
+    const cropNormalizedAnns = (
+      anns: MutableAnn[],
+      rx: number,
+      ry: number,
+      rw: number,
+      rh: number
+    ): MutableAnn[] => {
+      if (rw <= 0.001 || rh <= 0.001) return [];
+      const out: MutableAnn[] = [];
+      for (const a of anns) {
+        const nx1 = Math.max(rx, a.x);
+        const ny1 = Math.max(ry, a.y);
+        const nx2 = Math.min(rx + rw, a.x + a.w);
+        const ny2 = Math.min(ry + rh, a.y + a.h);
+        if (nx2 - nx1 < 0.006 || ny2 - ny1 < 0.006) continue;
+        out.push({
+          ...a,
+          x: clamp01((nx1 - rx) / rw),
+          y: clamp01((ny1 - ry) / rh),
+          w: clamp01((nx2 - nx1) / rw),
+          h: clamp01((ny2 - ny1) / rh),
+          points: (a.points || []).map((p) => ({
+            x: clamp01((p.x - rx) / rw),
+            y: clamp01((p.y - ry) / rh),
+          })),
+        });
+      }
+      return out;
+    };
+
+    const mapAnnotationsContain = (
+      anns: MutableAnn[],
+      origW: number,
+      origH: number,
+      boxW: number,
+      boxH: number
+    ): MutableAnn[] => {
+      if (origW <= 0 || origH <= 0) return anns;
+      const scale = Math.min(boxW / origW, boxH / origH);
+      const scaledW = origW * scale;
+      const scaledH = origH * scale;
+      const padX = (boxW - scaledW) / 2;
+      const padY = (boxH - scaledH) / 2;
+      return anns.map((a) => ({
+        ...a,
+        x: clamp01((padX + a.x * scaledW) / boxW),
+        y: clamp01((padY + a.y * scaledH) / boxH),
+        w: clamp01((a.w * scaledW) / boxW),
+        h: clamp01((a.h * scaledH) / boxH),
+        points: (a.points || []).map((p) => ({
+          x: clamp01((padX + p.x * scaledW) / boxW),
+          y: clamp01((padY + p.y * scaledH) / boxH),
+        })),
+      }));
+    };
+
+    const mapAnnotationsCover = (
+      anns: MutableAnn[],
+      origW: number,
+      origH: number,
+      boxW: number,
+      boxH: number
+    ): MutableAnn[] => {
+      if (origW <= 0 || origH <= 0) return anns;
+      const scale = Math.max(boxW / origW, boxH / origH);
+      const visW = boxW / (origW * scale);
+      const visH = boxH / (origH * scale);
+      const rx = (1 - visW) / 2;
+      const ry = (1 - visH) / 2;
+      return cropNormalizedAnns(anns, rx, ry, visW, visH);
+    };
+
+    const flipAnnotations = (anns: MutableAnn[], horiz: boolean, vert: boolean): MutableAnn[] =>
+      anns.map((a) => ({
+        ...a,
+        x: horiz ? clamp01(1 - (a.x + a.w)) : a.x,
+        y: vert ? clamp01(1 - (a.y + a.h)) : a.y,
+        points: (a.points || []).map((p) => ({
+          x: horiz ? clamp01(1 - p.x) : p.x,
+          y: vert ? clamp01(1 - p.y) : p.y,
+        })),
+      }));
+
+    const rotate90Annotations = (anns: MutableAnn[], deg: 90 | 180 | 270): MutableAnn[] => {
+      const rotPt = (px: number, py: number) => {
+        if (deg === 90) return { x: clamp01(1 - py), y: clamp01(px) };
+        if (deg === 180) return { x: clamp01(1 - px), y: clamp01(1 - py) };
+        return { x: clamp01(py), y: clamp01(1 - px) };
+      };
+      return anns.map((a) => {
+        const corners = [
+          rotPt(a.x, a.y),
+          rotPt(a.x + a.w, a.y),
+          rotPt(a.x + a.w, a.y + a.h),
+          rotPt(a.x, a.y + a.h),
+        ];
+        const xs = corners.map((c) => c.x);
+        const ys = corners.map((c) => c.y);
+        const minX = Math.min(...xs);
+        const maxX = Math.max(...xs);
+        const minY = Math.min(...ys);
+        const maxY = Math.max(...ys);
+        return {
+          ...a,
+          x: minX,
+          y: minY,
+          w: Math.max(0.002, maxX - minX),
+          h: Math.max(0.002, maxY - minY),
+          points: (a.points || []).map((p) => rotPt(p.x, p.y)),
+        };
+      });
+    };
+
+    const rotateAnnotations = (anns: MutableAnn[], angleDeg: number): MutableAnn[] => {
+      const rad = (angleDeg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const norm = Math.abs(cos) + Math.abs(sin);
+      const rotPt = (px: number, py: number) => {
+        const dx = px - 0.5;
+        const dy = py - 0.5;
+        return {
+          x: clamp01(0.5 + (dx * cos - dy * sin) / norm),
+          y: clamp01(0.5 + (dx * sin + dy * cos) / norm),
+        };
+      };
+      return anns.map((a) => {
+        const corners = [
+          rotPt(a.x, a.y),
+          rotPt(a.x + a.w, a.y),
+          rotPt(a.x + a.w, a.y + a.h),
+          rotPt(a.x, a.y + a.h),
+        ];
+        const xs = corners.map((c) => c.x);
+        const ys = corners.map((c) => c.y);
+        const minX = Math.min(...xs);
+        const maxX = Math.max(...xs);
+        const minY = Math.min(...ys);
+        const maxY = Math.max(...ys);
+        return {
+          ...a,
+          x: minX,
+          y: minY,
+          w: Math.max(0.002, maxX - minX),
+          h: Math.max(0.002, maxY - minY),
+          points: (a.points || []).map((p) => rotPt(p.x, p.y)),
+        };
+      });
+    };
+
+    const shearAnnotations = (anns: MutableAnn[], kx: number, ky: number): MutableAnn[] => {
+      const normX = 1 + Math.abs(kx);
+      const normY = 1 + Math.abs(ky);
+      const shearPt = (px: number, py: number) => {
+        const dx = px - 0.5;
+        const dy = py - 0.5;
+        return {
+          x: clamp01(0.5 + (dx + kx * dy) / normX),
+          y: clamp01(0.5 + (ky * dx + dy) / normY),
+        };
+      };
+      return anns.map((a) => {
+        const corners = [
+          shearPt(a.x, a.y),
+          shearPt(a.x + a.w, a.y),
+          shearPt(a.x + a.w, a.y + a.h),
+          shearPt(a.x, a.y + a.h),
+        ];
+        const xs = corners.map((c) => c.x);
+        const ys = corners.map((c) => c.y);
+        const minX = Math.min(...xs);
+        const maxX = Math.max(...xs);
+        const minY = Math.min(...ys);
+        const maxY = Math.max(...ys);
+        return {
+          ...a,
+          x: minX,
+          y: minY,
+          w: Math.max(0.002, maxX - minX),
+          h: Math.max(0.002, maxY - minY),
+          points: (a.points || []).map((p) => shearPt(p.x, p.y)),
+        };
+      });
+    };
+
+    const applyPixelNoise = async (inputBuf: Buffer, noisePct: number) => {
+      const { data, info } = await sharp(inputBuf)
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      const stride = Math.max(12, Math.round(100 / Math.max(0.1, noisePct)));
+      const amplitude = Math.min(64, Math.round(18 + noisePct * 8));
+      for (let idx = 0; idx < data.length; idx += stride) {
+        const delta = ((idx * 37) % (amplitude * 2)) - amplitude;
+        data[idx] = Math.max(0, Math.min(255, data[idx] + delta));
+      }
+      return sharp(data, {
+        raw: { width: info.width, height: info.height, channels: info.channels },
+      })
+        .jpeg({ quality: 88 })
+        .toBuffer();
+    };
+
     const versionPrefix = `projects/${projectId}/versions/v${version.versionNumber}`;
     let processedCount = 0;
-    let firstTrainSample: { imgPath: string; lblPath: string; name: string } | null = null;
+    const firstTrainSample: {
+      current: { imgPath: string; lblPath: string; name: string } | null;
+    } = { current: null };
     let validImageCount = 0;
+
+    interface PreparedTrainSample {
+      baseName: string;
+      buf: Buffer;
+      w: number;
+      h: number;
+      anns: MutableAnn[];
+      bucket: string;
+    }
+    const preparedTrainSamples: PreparedTrainSample[] = [];
+
+    const finishFinalTransformsAndSave = async (
+      bufInput: Buffer,
+      annsInput: MutableAnn[],
+      origW: number,
+      origH: number,
+      baseName: string,
+      splitName: 'train' | 'valid' | 'test',
+      bucket: string
+    ) => {
+      let pipeline = sharp(bufInput);
+      let currentAnns = annsInput;
+
+      if (resizeEnabled) {
+        const fitMode =
+          resizeMode === 'contain' || resizeMode === 'fit-reflect'
+            ? 'contain'
+            : resizeMode === 'cover'
+            ? 'cover'
+            : 'fill';
+        pipeline = pipeline.resize(targetW, targetH, {
+          fit: fitMode,
+          background: { r: 114, g: 114, b: 114 },
+        });
+        if (fitMode === 'contain') {
+          currentAnns = mapAnnotationsContain(currentAnns, origW, origH, targetW, targetH);
+        } else if (fitMode === 'cover') {
+          currentAnns = mapAnnotationsCover(currentAnns, origW, origH, targetW, targetH);
+        }
+      }
+
+      if (contrastMode === 'clahe') {
+        pipeline = pipeline.clahe({ width: 32, height: 32, maxSlope: 3 });
+      } else if (contrastMode === 'stretch') {
+        pipeline = pipeline.normalize();
+      }
+
+      if (grayscaleEnabled) {
+        pipeline = pipeline.grayscale();
+      }
+
+      const preprocessedBuf = await pipeline.jpeg({ quality: 90 }).toBuffer();
+      const prepMeta = await sharp(preprocessedBuf).metadata();
+      const prepW = prepMeta.width || targetW;
+      const prepH = prepMeta.height || targetH;
+
+      if (splitName === 'valid') validImageCount++;
+
+      await putStorageObject(
+        `${versionPrefix}/${splitName}/images/${baseName}.jpg`,
+        preprocessedBuf,
+        'image/jpeg',
+        bucket
+      );
+
+      const yoloTxt = formatYoloLabelLines(currentAnns, project.taskType);
+      await putStorageObject(
+        `${versionPrefix}/${splitName}/labels/${baseName}.txt`,
+        Buffer.from(yoloTxt, 'utf-8'),
+        'text/plain',
+        bucket
+      );
+
+      const localImgPath = path.join(datasetRoot, splitName, 'images', `${baseName}.jpg`);
+      const localLblPath = path.join(datasetRoot, splitName, 'labels', `${baseName}.txt`);
+      await fs.writeFile(localImgPath, preprocessedBuf);
+      await fs.writeFile(localLblPath, yoloTxt, 'utf-8');
+      if (splitName === 'train' && !firstTrainSample.current) {
+        firstTrainSample.current = { imgPath: localImgPath, lblPath: localLblPath, name: baseName };
+      }
+
+      processedCount++;
+
+      if (splitName === 'train') {
+        preparedTrainSamples.push({
+          baseName,
+          buf: preprocessedBuf,
+          w: prepW,
+          h: prepH,
+          anns: currentAnns,
+          bucket,
+        });
+      }
+    };
 
     for (const img of usableImages) {
       try {
+        let baseAnns = annsByImage.get(img.id) || [];
+
+        // Apply Modify Classes preprocessing
+        if (modifyClassesStep) {
+          const remapped: MutableAnn[] = [];
+          for (const a of baseAnns) {
+            if (omittedSet.has(a.className)) continue;
+            const targetName = remapMap[a.className] || a.className;
+            const newId = effectiveClassIdx.get(targetName);
+            remapped.push({
+              ...a,
+              className: targetName,
+              classId: typeof newId === 'number' ? newId : a.classId,
+            });
+          }
+          baseAnns = remapped;
+        }
+
+        // Apply Filter Null preprocessing
+        if (filterNullStep && baseAnns.length === 0) {
+          continue;
+        }
+
         const rawBuf = await getStorageObject(
           img.storageKey,
           img.storageBucket,
           img.storageBackend
         );
-        const preprocessedBuf = await sharp(rawBuf)
-          .rotate() // Auto-orient
-          .resize(640, 640, { fit: 'fill' })
-          .normalize()
-          .jpeg({ quality: 90 })
-          .toBuffer();
 
-        const baseName = img.filename.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9._-]/g, '_');
-        const splitName = img.split === 'valid' || img.split === 'test' ? img.split : 'train';
-        if (splitName === 'valid') validImageCount++;
+        let workingBuf = orientEnabled
+          ? await sharp(rawBuf).rotate().toBuffer()
+          : rawBuf;
+        const meta = await sharp(workingBuf).metadata();
+        let workingW = meta.width || img.width || 640;
+        let workingH = meta.height || img.height || 640;
 
-        await putStorageObject(
-          `${versionPrefix}/${splitName}/images/${baseName}.jpg`,
-          preprocessedBuf,
-          'image/jpeg',
-          img.storageBucket
-        );
-
-        const imgAnns = annsByImage.get(img.id) || [];
-        const yoloTxt = formatYoloLabelLines(imgAnns, project.taskType);
-        await putStorageObject(
-          `${versionPrefix}/${splitName}/labels/${baseName}.txt`,
-          Buffer.from(yoloTxt, 'utf-8'),
-          'text/plain',
-          img.storageBucket
-        );
-
-        const localImgPath = path.join(datasetRoot, splitName, 'images', `${baseName}.jpg`);
-        const localLblPath = path.join(datasetRoot, splitName, 'labels', `${baseName}.txt`);
-        await fs.writeFile(localImgPath, preprocessedBuf);
-        await fs.writeFile(localLblPath, yoloTxt, 'utf-8');
-        if (splitName === 'train' && !firstTrainSample) {
-          firstTrainSample = { imgPath: localImgPath, lblPath: localLblPath, name: baseName };
+        // Apply Static Crop preprocessing
+        if (staticCropStep) {
+          const x1 = clampNum(staticCropStep.params?.cropXMin, 0, 90, 5) / 100;
+          const x2 = clampNum(staticCropStep.params?.cropXMax, x1 * 100 + 10, 100, 95) / 100;
+          const y1 = clampNum(staticCropStep.params?.cropYMin, 0, 90, 5) / 100;
+          const y2 = clampNum(staticCropStep.params?.cropYMax, y1 * 100 + 10, 100, 95) / 100;
+          const left = Math.floor(x1 * workingW);
+          const top = Math.floor(y1 * workingH);
+          const extractW = Math.max(8, Math.round((x2 - x1) * workingW));
+          const extractH = Math.max(8, Math.round((y2 - y1) * workingH));
+          if (left + extractW <= workingW && top + extractH <= workingH) {
+            workingBuf = await sharp(workingBuf)
+              .extract({ left, top, width: extractW, height: extractH })
+              .toBuffer();
+            baseAnns = cropNormalizedAnns(
+              baseAnns,
+              left / workingW,
+              top / workingH,
+              extractW / workingW,
+              extractH / workingH
+            );
+            workingW = extractW;
+            workingH = extractH;
+          }
         }
 
-        processedCount++;
+        // Apply Isolate Objects preprocessing
+        if (isolateStep && baseAnns.length > 0) {
+          const padPct = clampNum(isolateStep.params?.isolatePaddingPct, 0, 50, 12) / 100;
+          const minX = Math.max(0, Math.min(...baseAnns.map((a) => a.x)) - padPct);
+          const minY = Math.max(0, Math.min(...baseAnns.map((a) => a.y)) - padPct);
+          const maxX = Math.min(1, Math.max(...baseAnns.map((a) => a.x + a.w)) + padPct);
+          const maxY = Math.min(1, Math.max(...baseAnns.map((a) => a.y + a.h)) + padPct);
+          const left = Math.floor(minX * workingW);
+          const top = Math.floor(minY * workingH);
+          const extractW = Math.max(8, Math.round((maxX - minX) * workingW));
+          const extractH = Math.max(8, Math.round((maxY - minY) * workingH));
+          if (left + extractW <= workingW && top + extractH <= workingH) {
+            workingBuf = await sharp(workingBuf)
+              .extract({ left, top, width: extractW, height: extractH })
+              .toBuffer();
+            baseAnns = cropNormalizedAnns(
+              baseAnns,
+              left / workingW,
+              top / workingH,
+              extractW / workingW,
+              extractH / workingH
+            );
+            workingW = extractW;
+            workingH = extractH;
+          }
+        }
 
-        // Smart augmentations on training split
-        if (splitName === 'train') {
-          const flippedBuf = await sharp(preprocessedBuf).flop().jpeg({ quality: 88 }).toBuffer();
-          await putStorageObject(
-            `${versionPrefix}/train/images/${baseName}_aug_flip.jpg`,
-            flippedBuf,
-            'image/jpeg',
-            img.storageBucket
-          );
-          const flippedAnns = imgAnns.map((a) => ({
-            ...a,
-            x: Math.max(0, 1 - (a.x + a.w)),
-            points: (a.points || []).map((p) => ({ x: 1 - p.x, y: p.y })),
-          }));
-          const flippedTxt = formatYoloLabelLines(flippedAnns, project.taskType);
-          await putStorageObject(
-            `${versionPrefix}/train/labels/${baseName}_aug_flip.txt`,
-            Buffer.from(flippedTxt, 'utf-8'),
-            'text/plain',
-            img.storageBucket
-          );
-          await fs.writeFile(
-            path.join(datasetRoot, 'train', 'images', `${baseName}_aug_flip.jpg`),
-            flippedBuf
-          );
-          await fs.writeFile(
-            path.join(datasetRoot, 'train', 'labels', `${baseName}_aug_flip.txt`),
-            flippedTxt,
-            'utf-8'
-          );
+        const baseName = img.filename.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9._-]/g, '_');
+        const splitName: 'train' | 'valid' | 'test' =
+          img.split === 'valid' || img.split === 'test' ? img.split : 'train';
 
-          const brightBuf = await sharp(preprocessedBuf)
-            .modulate({ brightness: 1.12 })
-            .jpeg({ quality: 88 })
-            .toBuffer();
-          await putStorageObject(
-            `${versionPrefix}/train/images/${baseName}_aug_bright.jpg`,
-            brightBuf,
-            'image/jpeg',
+        // Apply Tile preprocessing if > 1x1
+        const tileRows = Math.round(clampNum(tileStep?.params?.tileRows, 1, 4, 2));
+        const tileCols = Math.round(clampNum(tileStep?.params?.tileCols, 1, 4, 2));
+        if (tileStep && tileRows * tileCols > 1) {
+          for (let r = 0; r < tileRows; r++) {
+            for (let c = 0; c < tileCols; c++) {
+              const rx = c / tileCols;
+              const ry = r / tileRows;
+              const rw = 1 / tileCols;
+              const rh = 1 / tileRows;
+              const left = Math.floor(rx * workingW);
+              const top = Math.floor(ry * workingH);
+              const tw = Math.max(8, Math.min(workingW - left, Math.ceil(rw * workingW)));
+              const th = Math.max(8, Math.min(workingH - top, Math.ceil(rh * workingH)));
+              const tileBuf = await sharp(workingBuf)
+                .extract({ left, top, width: tw, height: th })
+                .toBuffer();
+              const tileAnns = cropNormalizedAnns(baseAnns, left / workingW, top / workingH, tw / workingW, th / workingH);
+              await finishFinalTransformsAndSave(
+                tileBuf,
+                tileAnns,
+                tw,
+                th,
+                `${baseName}_tile_r${r}c${c}`,
+                splitName,
+                img.storageBucket
+              );
+            }
+          }
+        } else {
+          await finishFinalTransformsAndSave(
+            workingBuf,
+            baseAnns,
+            workingW,
+            workingH,
+            baseName,
+            splitName,
             img.storageBucket
-          );
-          await putStorageObject(
-            `${versionPrefix}/train/labels/${baseName}_aug_bright.txt`,
-            Buffer.from(yoloTxt, 'utf-8'),
-            'text/plain',
-            img.storageBucket
-          );
-          await fs.writeFile(
-            path.join(datasetRoot, 'train', 'images', `${baseName}_aug_bright.jpg`),
-            brightBuf
-          );
-          await fs.writeFile(
-            path.join(datasetRoot, 'train', 'labels', `${baseName}_aug_bright.txt`),
-            yoloTxt,
-            'utf-8'
           );
         }
       } catch (err) {
@@ -523,20 +1418,511 @@ export async function runSmartTrainingPipeline(params: {
       }
     }
 
+    // Phase 2: Augmenting Training Split
+    await db
+      .update(trainingRuns)
+      .set({ status: 'augmenting' })
+      .where(eq(trainingRuns.id, runId));
+
+    const enabledAugs = augConfigs.filter((a) => a.enabled !== false);
+    const trainBaseCount = Math.max(1, preparedTrainSamples.length);
+    const augMultiplier =
+      enabledAugs.length === 0
+        ? 1
+        : Math.max(
+            1,
+            Math.min(
+              5,
+              Math.round(
+                (version.totalAugmentedImages - version.validCount - version.testCount) /
+                  Math.max(1, version.trainCount || trainBaseCount)
+              ) || 1
+            )
+          );
+    const neededAugVariants = Math.max(0, augMultiplier - 1);
+
+    if (neededAugVariants > 0 && enabledAugs.length > 0 && preparedTrainSamples.length > 0) {
+      for (let idxSample = 0; idxSample < preparedTrainSamples.length; idxSample++) {
+        const sample = preparedTrainSamples[idxSample];
+        type AugBuilder = {
+          suffix: string;
+          run: () => Promise<{ buf: Buffer; anns: MutableAnn[] }>;
+        };
+        const builders: AugBuilder[] = [];
+
+        for (const aug of enabledAugs) {
+          const p = aug.params || {};
+          switch (aug.id) {
+            case 'flip': {
+              const h = p.horizontal !== false;
+              const v = Boolean(p.vertical ?? p.flipVertical);
+              builders.push({
+                suffix: 'aug_flip',
+                run: async () => {
+                  let s = sharp(sample.buf);
+                  if (h) s = s.flop();
+                  if (v) s = s.flip();
+                  return {
+                    buf: await s.jpeg({ quality: 88 }).toBuffer(),
+                    anns: flipAnnotations(sample.anns, h, v),
+                  };
+                },
+              });
+              break;
+            }
+            case 'rotate90': {
+              const dirs: Array<90 | 180 | 270> = [];
+              if (p.clockwise !== false) dirs.push(90);
+              if (p.counterClockwise !== false) dirs.push(270);
+              if (p.upsideDown) dirs.push(180);
+              const angle90 = dirs.length > 0 ? dirs[idxSample % dirs.length] : 90;
+              builders.push({
+                suffix: `aug_rot${angle90}`,
+                run: async () => {
+                  const buf = await sharp(sample.buf)
+                    .rotate(angle90)
+                    .resize(sample.w, sample.h, { fit: 'fill' })
+                    .jpeg({ quality: 88 })
+                    .toBuffer();
+                  return {
+                    buf,
+                    anns: rotate90Annotations(sample.anns, angle90),
+                  };
+                },
+              });
+              break;
+            }
+            case 'crop': {
+              const minZ = clampNum(p.minZoomPct, 0, 40, 0);
+              const maxZ = clampNum(p.maxZoomPct, Math.max(5, minZ), 60, 20);
+              const zoomPct = ((minZ + maxZ) / 2) / 100;
+              const keepFrac = Math.max(0.4, 1 - zoomPct);
+              const rx = (1 - keepFrac) * (idxSample % 2 === 0 ? 0.35 : 0.65);
+              const ry = (1 - keepFrac) * (idxSample % 3 === 0 ? 0.35 : 0.65);
+              builders.push({
+                suffix: 'aug_crop',
+                run: async () => {
+                  const left = Math.floor(rx * sample.w);
+                  const top = Math.floor(ry * sample.h);
+                  const cw = Math.max(8, Math.round(keepFrac * sample.w));
+                  const ch = Math.max(8, Math.round(keepFrac * sample.h));
+                  const buf = await sharp(sample.buf)
+                    .extract({ left, top, width: Math.min(sample.w - left, cw), height: Math.min(sample.h - top, ch) })
+                    .resize(sample.w, sample.h, { fit: 'fill' })
+                    .jpeg({ quality: 88 })
+                    .toBuffer();
+                  return {
+                    buf,
+                    anns: cropNormalizedAnns(sample.anns, left / sample.w, top / sample.h, cw / sample.w, ch / sample.h),
+                  };
+                },
+              });
+              break;
+            }
+            case 'rotation': {
+              const deg = clampNum(p.rotationDeg, 1, 45, 15);
+              builders.push({
+                suffix: 'aug_rot',
+                run: async () => {
+                  const angle = idxSample % 2 === 0 ? deg : -deg;
+                  const buf = await sharp(sample.buf)
+                    .rotate(angle, { background: { r: 114, g: 114, b: 114 } })
+                    .resize(sample.w, sample.h, { fit: 'fill' })
+                    .jpeg({ quality: 88 })
+                    .toBuffer();
+                  return { buf, anns: rotateAnnotations(sample.anns, angle) };
+                },
+              });
+              break;
+            }
+            case 'shear': {
+              const kxDeg = clampNum(p.shearXDeg, 0, 30, 10);
+              const kyDeg = clampNum(p.shearYDeg, 0, 30, 10);
+              builders.push({
+                suffix: 'aug_shear',
+                run: async () => {
+                  const sign = idxSample % 2 === 0 ? 1 : -1;
+                  const kx = Math.tan((sign * kxDeg * Math.PI) / 180) * 0.55;
+                  const ky = Math.tan((sign * kyDeg * Math.PI) / 180) * 0.55;
+                  const buf = await sharp(sample.buf)
+                    .affine(
+                      [
+                        [1, kx],
+                        [ky, 1],
+                      ],
+                      { background: { r: 114, g: 114, b: 114 } }
+                    )
+                    .resize(sample.w, sample.h, { fit: 'fill' })
+                    .jpeg({ quality: 88 })
+                    .toBuffer();
+                  return { buf, anns: shearAnnotations(sample.anns, kx, ky) };
+                },
+              });
+              break;
+            }
+            case 'grayscale': {
+              const pct = clampNum(p.grayscalePct, 5, 100, 25);
+              if (((idxSample * 37) % 100) < pct || idxSample === 0) {
+                builders.push({
+                  suffix: 'aug_gray',
+                  run: async () => ({
+                    buf: await sharp(sample.buf).grayscale().jpeg({ quality: 88 }).toBuffer(),
+                    anns: sample.anns,
+                  }),
+                });
+              }
+              break;
+            }
+            case 'hue': {
+              const deg = clampNum(p.hueDeg, 1, 45, 15);
+              builders.push({
+                suffix: 'aug_hue',
+                run: async () => {
+                  const shift = idxSample % 2 === 0 ? deg : 360 - deg;
+                  return {
+                    buf: await sharp(sample.buf)
+                      .modulate({ hue: shift })
+                      .jpeg({ quality: 88 })
+                      .toBuffer(),
+                    anns: sample.anns,
+                  };
+                },
+              });
+              break;
+            }
+            case 'saturation': {
+              const pct = clampNum(p.saturationPct, 5, 80, 25);
+              builders.push({
+                suffix: 'aug_sat',
+                run: async () => {
+                  const factor =
+                    idxSample % 2 === 0
+                      ? 1 + pct / 100
+                      : Math.max(0.25, 1 - pct / 100);
+                  return {
+                    buf: await sharp(sample.buf)
+                      .modulate({ saturation: factor })
+                      .jpeg({ quality: 88 })
+                      .toBuffer(),
+                    anns: sample.anns,
+                  };
+                },
+              });
+              break;
+            }
+            case 'brightness': {
+              const pct = clampNum(p.brightnessPct, 1, 99, 15);
+              const allowBrighten = p.brighten !== false;
+              const allowDarken = p.darken !== false;
+              builders.push({
+                suffix: 'aug_bright',
+                run: async () => {
+                  const brighten =
+                    allowBrighten && allowDarken
+                      ? idxSample % 2 === 0
+                      : allowBrighten;
+                  const factor = brighten
+                    ? 1 + pct / 100
+                    : Math.max(0.2, 1 - pct / 100);
+                  return {
+                    buf: await sharp(sample.buf)
+                      .modulate({ brightness: factor })
+                      .jpeg({ quality: 88 })
+                      .toBuffer(),
+                    anns: sample.anns,
+                  };
+                },
+              });
+              break;
+            }
+            case 'exposure': {
+              const pct = clampNum(p.exposurePct, 1, 60, 15);
+              const allowBrighten = p.brighten !== false;
+              const allowDarken = p.darken !== false;
+              builders.push({
+                suffix: 'aug_exp',
+                run: async () => {
+                  const brighten =
+                    allowBrighten && allowDarken
+                      ? idxSample % 2 === 0
+                      : allowBrighten;
+                  const gain = brighten ? 1 + pct / 100 : Math.max(0.4, 1 - pct / 100);
+                  return {
+                    buf: await sharp(sample.buf)
+                      .linear(gain, 0)
+                      .jpeg({ quality: 88 })
+                      .toBuffer(),
+                    anns: sample.anns,
+                  };
+                },
+              });
+              break;
+            }
+            case 'blur': {
+              const sigma = clampNum(p.blurPx, 0.5, 10, 1.5);
+              builders.push({
+                suffix: 'aug_blur',
+                run: async () => ({
+                  buf: await sharp(sample.buf)
+                    .blur(Math.max(0.3, sigma))
+                    .jpeg({ quality: 88 })
+                    .toBuffer(),
+                  anns: sample.anns,
+                }),
+              });
+              break;
+            }
+            case 'noise': {
+              const pct = clampNum(p.noisePct ?? 0.5, 0.1, 10, 0.5);
+              builders.push({
+                suffix: 'aug_noise',
+                run: async () => ({
+                  buf: await applyPixelNoise(sample.buf, pct),
+                  anns: sample.anns,
+                }),
+              });
+              break;
+            }
+            case 'cutout': {
+              const count = Math.round(clampNum(p.cutoutCount, 1, 10, 3));
+              const sizePct = clampNum(p.cutoutSizePct, 2, 35, 10);
+              builders.push({
+                suffix: 'aug_cutout',
+                run: async () => {
+                  const boxW = Math.max(8, Math.round(sample.w * Math.sqrt(sizePct / 100)));
+                  const boxH = Math.max(8, Math.round(sample.h * Math.sqrt(sizePct / 100)));
+                  const overlays: Array<{ input: Buffer; left: number; top: number }> = [];
+                  for (let k = 0; k < count; k++) {
+                    const left = Math.round(
+                      ((idxSample * 53 + k * 97) % Math.max(1, sample.w - boxW))
+                    );
+                    const top = Math.round(
+                      ((idxSample * 71 + k * 41) % Math.max(1, sample.h - boxH))
+                    );
+                    const patch = await sharp({
+                      create: {
+                        width: boxW,
+                        height: boxH,
+                        channels: 3,
+                        background: { r: 16, g: 16, b: 18 },
+                      },
+                    })
+                      .png()
+                      .toBuffer();
+                    overlays.push({ input: patch, left, top });
+                  }
+                  const buf = await sharp(sample.buf)
+                    .composite(overlays)
+                    .jpeg({ quality: 88 })
+                    .toBuffer();
+                  return { buf, anns: sample.anns };
+                },
+              });
+              break;
+            }
+            case 'mosaic': {
+              if (preparedTrainSamples.length >= 2) {
+                builders.push({
+                  suffix: 'aug_mosaic',
+                  run: async () => {
+                    const hw = Math.max(32, Math.floor(sample.w / 2));
+                    const hh = Math.max(32, Math.floor(sample.h / 2));
+                    const picks = [0, 1, 2, 3].map(
+                      (k) => preparedTrainSamples[(idxSample + k) % preparedTrainSamples.length]
+                    );
+                    const quads = [
+                      { left: 0, top: 0, qx: 0, qy: 0 },
+                      { left: hw, top: 0, qx: 0.5, qy: 0 },
+                      { left: 0, top: hh, qx: 0, qy: 0.5 },
+                      { left: hw, top: hh, qx: 0.5, qy: 0.5 },
+                    ];
+                    const inputs = await Promise.all(
+                      picks.map((pk, qi) =>
+                        sharp(pk.buf)
+                          .resize(hw, hh, { fit: 'fill' })
+                          .toBuffer()
+                          .then((input) => ({
+                            input,
+                            left: quads[qi].left,
+                            top: quads[qi].top,
+                          }))
+                      )
+                    );
+                    const buf = await sharp({
+                      create: {
+                        width: sample.w,
+                        height: sample.h,
+                        channels: 3,
+                        background: { r: 114, g: 114, b: 114 },
+                      },
+                    })
+                      .composite(inputs)
+                      .jpeg({ quality: 88 })
+                      .toBuffer();
+
+                    const mergedAnns: MutableAnn[] = [];
+                    picks.forEach((pk, qi) => {
+                      const q = quads[qi];
+                      for (const a of pk.anns) {
+                        mergedAnns.push({
+                          ...a,
+                          x: clamp01(a.x * 0.5 + q.qx),
+                          y: clamp01(a.y * 0.5 + q.qy),
+                          w: clamp01(a.w * 0.5),
+                          h: clamp01(a.h * 0.5),
+                          points: (a.points || []).map((pt) => ({
+                            x: clamp01(pt.x * 0.5 + q.qx),
+                            y: clamp01(pt.y * 0.5 + q.qy),
+                          })),
+                        });
+                      }
+                    });
+                    return { buf, anns: mergedAnns };
+                  },
+                });
+              }
+              break;
+            }
+            case 'bbox-flip':
+            case 'bbox-rotate90':
+            case 'bbox-crop':
+            case 'bbox-rotation':
+            case 'bbox-shear':
+            case 'bbox-brightness':
+            case 'bbox-exposure':
+            case 'bbox-blur':
+            case 'bbox-noise': {
+              if (sample.anns.length > 0) {
+                builders.push({
+                  suffix: `aug_${aug.id.replace('-', '_')}`,
+                  run: async () => {
+                    const overlays: Array<{ input: Buffer; left: number; top: number }> = [];
+                    const updatedAnns = [...sample.anns];
+                    for (let ai = 0; ai < Math.min(6, sample.anns.length); ai++) {
+                      const a = sample.anns[ai];
+                      const left = Math.max(0, Math.floor(a.x * sample.w));
+                      const top = Math.max(0, Math.floor(a.y * sample.h));
+                      const bw = Math.min(sample.w - left, Math.max(8, Math.round(a.w * sample.w)));
+                      const bh = Math.min(sample.h - top, Math.max(8, Math.round(a.h * sample.h)));
+                      if (bw < 8 || bh < 8) continue;
+
+                      let patch = sharp(sample.buf).extract({ left, top, width: bw, height: bh });
+                      if (aug.id === 'bbox-flip') {
+                        const h = p.horizontal !== false;
+                        const v = Boolean(p.vertical);
+                        if (h) patch = patch.flop();
+                        if (v) patch = patch.flip();
+                        updatedAnns[ai] = {
+                          ...a,
+                          points: (a.points || []).map((pt) => ({
+                            x: h ? clamp01(a.x + (a.x + a.w - pt.x)) : pt.x,
+                            y: v ? clamp01(a.y + (a.y + a.h - pt.y)) : pt.y,
+                          })),
+                        };
+                      } else if (aug.id === 'bbox-rotate90') {
+                        patch = patch.rotate(90).resize(bw, bh, { fit: 'fill' });
+                      } else if (aug.id === 'bbox-crop') {
+                        const frac = 1 - clampNum(p.maxZoomPct, 5, 45, 15) / 100;
+                        const cw = Math.max(6, Math.round(bw * frac));
+                        const ch = Math.max(6, Math.round(bh * frac));
+                        const cx = Math.floor((bw - cw) / 2);
+                        const cy = Math.floor((bh - ch) / 2);
+                        const cropped = await patch.extract({ left: cx, top: cy, width: cw, height: ch }).toBuffer();
+                        patch = sharp(cropped).resize(bw, bh, { fit: 'fill' });
+                      } else if (aug.id === 'bbox-rotation') {
+                        const deg = clampNum(p.rotationDeg, 1, 45, 15);
+                        patch = patch.rotate(idxSample % 2 === 0 ? deg : -deg).resize(bw, bh, { fit: 'fill' });
+                      } else if (aug.id === 'bbox-shear') {
+                        const kx = Math.tan((clampNum(p.shearXDeg, 0, 30, 10) * Math.PI) / 180) * 0.45;
+                        const ky = Math.tan((clampNum(p.shearYDeg, 0, 30, 10) * Math.PI) / 180) * 0.45;
+                        patch = patch.affine([[1, kx], [ky, 1]]).resize(bw, bh, { fit: 'fill' });
+                      } else if (aug.id === 'bbox-brightness') {
+                        const pct = clampNum(p.brightnessPct, 1, 99, 20);
+                        const gain = p.brighten !== false && (idxSample % 2 === 0 || p.darken === false)
+                          ? 1 + pct / 100
+                          : Math.max(0.25, 1 - pct / 100);
+                        patch = patch.modulate({ brightness: gain });
+                      } else if (aug.id === 'bbox-exposure') {
+                        const pct = clampNum(p.exposurePct, 1, 60, 15);
+                        const gain = p.brighten !== false && (idxSample % 2 === 0 || p.darken === false)
+                          ? 1 + pct / 100
+                          : Math.max(0.4, 1 - pct / 100);
+                        patch = patch.linear(gain, 0);
+                      } else if (aug.id === 'bbox-blur') {
+                        patch = patch.blur(Math.max(0.3, clampNum(p.blurPx, 0.5, 10, 1.5)));
+                      } else if (aug.id === 'bbox-noise') {
+                        const rawPatch = await patch.toBuffer();
+                        const noisyPatch = await applyPixelNoise(rawPatch, clampNum(p.noisePct ?? 0.5, 0.1, 10, 0.5));
+                        patch = sharp(noisyPatch);
+                      }
+
+                      const patchBuf = await patch.toBuffer();
+                      overlays.push({ input: patchBuf, left, top });
+                    }
+
+                    if (overlays.length === 0) {
+                      return { buf: sample.buf, anns: sample.anns };
+                    }
+                    const buf = await sharp(sample.buf)
+                      .composite(overlays)
+                      .jpeg({ quality: 88 })
+                      .toBuffer();
+                    return { buf, anns: updatedAnns };
+                  },
+                });
+              }
+              break;
+            }
+          }
+        }
+
+        if (builders.length > 0) {
+          for (let slot = 0; slot < neededAugVariants; slot++) {
+            const b = builders[slot % builders.length];
+            const suffix = slot < builders.length ? b.suffix : `${b.suffix}_${slot + 1}`;
+            const { buf: augBuf, anns: augAnns } = await b.run();
+            const augTxt = formatYoloLabelLines(augAnns, project.taskType);
+
+            await putStorageObject(
+              `${versionPrefix}/train/images/${sample.baseName}_${suffix}.jpg`,
+              augBuf,
+              'image/jpeg',
+              sample.bucket
+            );
+            await putStorageObject(
+              `${versionPrefix}/train/labels/${sample.baseName}_${suffix}.txt`,
+              Buffer.from(augTxt, 'utf-8'),
+              'text/plain',
+              sample.bucket
+            );
+            await fs.writeFile(
+              path.join(datasetRoot, 'train', 'images', `${sample.baseName}_${suffix}.jpg`),
+              augBuf
+            );
+            await fs.writeFile(
+              path.join(datasetRoot, 'train', 'labels', `${sample.baseName}_${suffix}.txt`),
+              augTxt,
+              'utf-8'
+            );
+          }
+        }
+      }
+    }
+
     // Ensure valid split is never empty for Ultralytics YOLO
-    if (validImageCount === 0 && firstTrainSample) {
+    if (validImageCount === 0 && firstTrainSample.current) {
       await fs.copyFile(
-        firstTrainSample.imgPath,
-        path.join(datasetRoot, 'valid', 'images', `${firstTrainSample.name}.jpg`)
+        firstTrainSample.current.imgPath,
+        path.join(datasetRoot, 'valid', 'images', `${firstTrainSample.current.name}.jpg`)
       );
       await fs.copyFile(
-        firstTrainSample.lblPath,
-        path.join(datasetRoot, 'valid', 'labels', `${firstTrainSample.name}.txt`)
+        firstTrainSample.current.lblPath,
+        path.join(datasetRoot, 'valid', 'labels', `${firstTrainSample.current.name}.txt`)
       );
     }
 
     // Store data.yaml in RustFS
-    const yamlContent = buildDataYaml(`./${project.slug}`, project.classes);
+    const yamlContent = buildDataYaml(`./${project.slug}`, effectiveClasses);
     const yamlStored = await putStorageObject(
       `${versionPrefix}/data.yaml`,
       Buffer.from(yamlContent, 'utf-8'),
@@ -546,7 +1932,7 @@ export async function runSmartTrainingPipeline(params: {
     const localDataYaml = path.join(datasetRoot, 'data.yaml');
     await fs.writeFile(
       localDataYaml,
-      buildDataYaml(datasetRoot.replace(/\\/g, '/'), project.classes),
+      buildDataYaml(datasetRoot.replace(/\\/g, '/'), effectiveClasses),
       'utf-8'
     );
 
@@ -555,12 +1941,7 @@ export async function runSmartTrainingPipeline(params: {
       .set({ manifestKey: yamlStored.key })
       .where(eq(datasetVersions.id, versionId));
 
-    // Phase 2: Augmenting status transition
-    await db
-      .update(trainingRuns)
-      .set({ status: 'augmenting' })
-      .where(eq(trainingRuns.id, runId));
-    await sleep(400);
+    await sleep(300);
 
     // Phase 3: Target YOLO Training Epochs
     await db
@@ -570,6 +1951,12 @@ export async function runSmartTrainingPipeline(params: {
 
     const totalEpochs = run.totalEpochs;
     await db.delete(trainingEpochs).where(eq(trainingEpochs.runId, runId));
+
+    const mosaicAug = enabledAugs.find((a) => a.id === 'mosaic');
+    const mosaicWeight = mosaicAug
+      ? Math.max(0.1, Math.min(1.0, Number(mosaicAug.params?.mosaicProb ?? 100) / 100))
+      : 0.0;
+    const effectiveImgsz = params.imgsz || (resizeEnabled ? Math.max(targetW, targetH) : 640);
 
     const hw = await detectHardwareCapabilities();
     if (hw.yoloTrainReady && hw.pythonBin) {
@@ -581,6 +1968,9 @@ export async function runSmartTrainingPipeline(params: {
         totalEpochs,
         runsDir: runsRoot,
         runId,
+        mosaic: mosaicWeight,
+        imgsz: effectiveImgsz,
+        batch: params.batchSize || 0,
       });
 
       let weightsKey: string | null = null;
@@ -727,7 +2117,7 @@ export async function runSmartTrainingPipeline(params: {
       baseTeacherModel: project.baseModel,
       targetStudentModel: run.targetModel,
       taskType: project.taskType,
-      classes: project.classes,
+      classes: effectiveClasses,
       datasetImagesProcessed: processedCount,
       totalAugmentedImages: version.totalAugmentedImages,
       metrics: lastEpoch,
