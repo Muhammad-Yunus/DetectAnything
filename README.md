@@ -24,68 +24,70 @@ Turn raw unlabeled images into production-ready YOLOv11 / YOLOv8 / YOLOv5 models
 ## Interface & Workflow Preview
 
 <p align="center">
-  <img src="docs/Screenshot_2026-12-02_223447_d08bed3a.png" alt="DetectAnything Project Overview and Autodistill Knowledge Transfer Graph" width="100%" />
+  <img src="docs/Screenshot_2026-12-05_210753_251558fa.png" alt="DetectAnything Project Overview and Autodistill Knowledge Transfer Graph" width="100%" />
   <br />
-  <sub><b>Project Overview & Autodistill Knowledge Transfer Graph</b> — Define your teacher foundation model (Grounding DINO / SAM 2.1) and distill labels into edge-ready YOLO architectures.</sub>
+  <sub><b>Project Overview & Autodistill Knowledge Transfer Graph</b> — Define your teacher foundation model (Grounding DINO / SAM) and distill labels into edge-ready YOLO architectures.</sub>
 </p>
 
 <table>
   <tr>
-    <td width="33%" align="center" valign="top">
-      <img src="docs/Screenshot_2026-12-02_223325_5e131415.png" alt="Projects Workspace" width="100%" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/Screenshot_2026-12-05_210759_c876976d.png" alt="Chunked Upload & Thumbnail Grid" width="100%" />
       <br />
-      <sub><b>Projects Workspace</b><br />Multi-project hub backed by PostgreSQL & RustFS</sub>
+      <sub><b>Upload Data</b><br />256 KB chunked uploads to RustFS S3 with fast WebP thumbnail previews & auto train/valid/test split</sub>
     </td>
-    <td width="33%" align="center" valign="top">
-      <img src="docs/Screenshot_2026-12-02_223434_3e06527e.png" alt="Create Autodistill Project" width="100%" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/Screenshot_2026-12-05_210807_ad6a5821.png" alt="Autodistill & Annotate Grid" width="100%" />
       <br />
-      <sub><b>Create Autodistill Project</b><br />Task type, YOLO target & zero-shot prompts</sub>
-    </td>
-    <td width="33%" align="center" valign="top">
-      <img src="docs/Screenshot_2026-12-02_223555_d6b14e00.png" alt="Chunked Upload Queue" width="100%" />
-      <br />
-      <sub><b>Chunked Upload to RustFS S3</b><br />256 KB verified chunks with auto train/valid/test split</sub>
+      <sub><b>Autodistill & Annotate Batch</b><br />Zero-shot Grounding DINO + SAM labeling with aspect-matched polygon overlays</sub>
     </td>
   </tr>
   <tr>
-    <td width="33%" align="center" valign="top">
-      <img src="docs/Screenshot_2026-12-02_232229_a0010357.png" alt="Active Project Card" width="100%" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/Screenshot_2026-12-05_210824_b303ba16.png" alt="Interactive Annotation Canvas" width="100%" />
       <br />
-      <sub><b>Active Project Overview</b><br />Image counts, label progress & model pipeline</sub>
+      <sub><b>Manual Annotation Studio</b><br />Full-resolution interactive canvas to inspect, draw, and refine bounding boxes & polygon masks</sub>
     </td>
-    <td width="33%" align="center" valign="top">
-      <img src="docs/Screenshot_2026-12-03_002144_19971abc.png" alt="Autodistill & Annotate Grid" width="100%" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/Screenshot_2026-12-05_210833_53a636c6.png" alt="Dataset Health Check" width="100%" />
       <br />
-      <sub><b>Autodistill & Annotate Batch</b><br />Batch zero-shot labeling without any LLM</sub>
-    </td>
-    <td width="33%" align="center" valign="top">
-      <img src="docs/Screenshot_2026-12-03_002128_b4d7fbee.png" alt="Interactive Annotation Canvas" width="100%" />
-      <br />
-      <sub><b>Manual Annotation Studio</b><br />Inspect, draw boxes/polygons & refine AI masks</sub>
+      <sub><b>Dataset Health Check</b><br />Real-time class balance, megapixel distribution, dimension insights & split explorer</sub>
     </td>
   </tr>
   <tr>
-    <td width="33%" align="center" valign="top">
-      <img src="docs/Screenshot_2026-12-03_003410_336c072e.png" alt="Versions, Preprocessing & Augmentation" width="100%" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/Screenshot_2026-12-05_210846_0a355986.png" alt="Versions & Smart Training" width="100%" />
       <br />
-      <sub><b>Versions & Smart Augmentation</b><br />Sharp auto-orient, 640x640 resize & 3x expansion</sub>
+      <sub><b>Versions & Smart Training</b><br />Auto-applied preprocessing & smart augmentation defaults with full add, remove, and edit controls</sub>
     </td>
-    <td width="33%" align="center" valign="top">
-      <img src="docs/Screenshot_2026-12-03_002321_e2cf9448.png" alt="Live Training Report" width="100%" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/Screenshot_2026-12-05_210853_1bfcb25a.png" alt="Preprocessing Options Catalog Modal" width="100%" />
       <br />
-      <sub><b>Training Report</b><br />Real-time mAP@50, Precision, Recall & Loss curves</sub>
-    </td>
-    <td width="33%" align="center" valign="top">
-      <img src="docs/Screenshot_2026-12-03_003501_c04d02cf.png" alt="Export YOLOv11 ZIP & Sandbox" width="100%" />
-      <br />
-      <sub><b>Export & Live Test Sandbox</b><br />Download YOLOv11 ZIP bundle & test inference</sub>
+      <sub><b>Preprocessing Options Catalog</b><br />Add & configure Auto-Orient, Resize, Contrast, Tile, Static Crop, Isolate Objects, Grayscale, Filter Null & Modify Classes</sub>
     </td>
   </tr>
   <tr>
-    <td colspan="3" align="center" valign="top">
-      <img src="docs/Screenshot_2026-12-03_002807_02366027.png" alt="Live Model Test Sandbox Multi-Object Detection" width="66%" />
+    <td width="50%" align="center" valign="top">
+      <img src="docs/Screenshot_2026-12-05_210912_af25e128.png" alt="Augmentation Options Catalog Modal" width="100%" />
       <br />
-      <sub><b>Live Model Test Sandbox</b> — Run trained `.pt` weights or Grounding DINO directly inside the browser with latency & confidence telemetry.</sub>
+      <sub><b>Augmentation Options Catalog</b><br />Image-level & bounding-box-level augmentations with live before/after parameter preview modals</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/Screenshot_2026-12-05_210906_20aedcc8.png" alt="Generate Version & Train Target YOLO" width="100%" />
+      <br />
+      <sub><b>Generate Version & Train Target YOLO</b><br />Snapshot custom dataset versions in RustFS S3 and launch YOLOv11 / YOLOv8 / YOLOv5 training</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/Screenshot_2026-12-05_210913_93edf383.png" alt="Live Training Report" width="100%" />
+      <br />
+      <sub><b>Training Report</b><br />Real-time mAP@50 (93.4%), Precision, Recall, Box/Class/Seg loss curves & per-class metrics</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/Screenshot_2026-12-05_210914_b9bc901a.png" alt="Export & Live Test Sandbox" width="100%" />
+      <br />
+      <sub><b>Export & Live Model Test Sandbox</b><br />Download YOLOv11 ZIP bundles and run live inference on trained `.pt` weights</sub>
     </td>
   </tr>
 </table>
@@ -110,6 +112,7 @@ detectanything/
 │   │   ├── DatasetHealthView.tsx      # Class balance, dimension & size analytics
 │   │   ├── ExportDeployView.tsx       # YOLO ZIP bundle download & live test sandbox
 │   │   ├── ManualEditorModal.tsx      # Canvas bounding-box & polygon editor + AI detect
+│   │   ├── PipelinePreviewModals.tsx  # Preprocessing/augmentation catalog & before/after preview modals
 │   │   ├── ProjectOverview.tsx        # Knowledge transfer graph & prompt configuration
 │   │   ├── ProjectsHome.tsx           # Project workspace dashboard
 │   │   ├── RuntimeModelsView.tsx      # In-app runtime config, model downloader & self-test UI
@@ -120,7 +123,8 @@ detectanything/
 │   │   ├── index.ts                   # Lazy PostgreSQL pg.Pool & Drizzle ORM client
 │   │   └── schema.ts                  # Relational tables (users, sessions, projects, images, runs)
 │   ├── lib/
-│   │   └── api.ts                     # Safe HTTP fetch wrapper & Bearer token sync
+│   │   ├── api.ts                     # Safe HTTP fetch wrapper & Bearer token sync
+│   │   └── pipelineCatalog.ts         # Full preprocessing & augmentation option catalog + formatters
 │   ├── server/
 │   │   ├── auth.ts                    # scrypt password hashing & HttpOnly cookie/Bearer sessions
 │   │   ├── autodistill.ts             # Vision routing (External API -> Python GPU -> CPU ONNX) & setup jobs
