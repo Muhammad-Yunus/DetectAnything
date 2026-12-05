@@ -17,6 +17,11 @@ Turn raw unlabeled images into production-ready YOLOv11 / YOLOv8 / YOLOv5 models
   <img src="https://img.shields.io/badge/Runtime-CUDA_%7C_MPS_%7C_ONNX-16A34A?style=for-the-badge" alt="CUDA MPS ONNX" />
 </p>
 
+<p>
+  <strong>Try in Google Colab</strong><br />
+  <a href="https://colab.research.google.com/github/Muhammad-Yunus/DetectAnything/blob/main/notebook/DetectAnything_Colab_Runtime.ipynb" target="_blank"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"/></a>
+</p>
+
 </div>
 
 ---
@@ -94,11 +99,24 @@ Turn raw unlabeled images into production-ready YOLOv11 / YOLOv8 / YOLOv5 models
 
 ---
 
+## Companion Inference & Streaming Ecosystem
+
+Pair your exported DetectAnything YOLO models with these companion repositories for visual inference orchestration and real-time video pipelines:
+
+| Repository | Role | Description |
+| :--- | :--- | :--- |
+| [**VisionFlow**](https://github.com/Muhammad-Yunus/VisionFlow) | **YOLO Inference Workflow Builder** | Node-based visual workflow builder for YOLO model inference (similar to Roboflow Workflows) — chain detection, filtering, business logic, and output actions using trained `.pt` weights. |
+| [**Gstreamer-Studio**](https://github.com/Muhammad-Yunus/Gstreamer-Studio) | **GStreamer Video Pipeline Studio** | Visual GStreamer pipeline designer for hardware-accelerated RTSP/camera ingestion, frame routing, and low-latency edge video analytics. |
+
+---
+
 ## Project Structure
 
 ```text
 detectanything/
 ├── docs/                              # Documentation screenshots & media assets
+├── notebook/
+│   └── DetectAnything_Colab_Runtime.ipynb  # One-click Google Colab GPU setup & ngrok tunnel notebook
 ├── python/                            # GPU & Ultralytics Python workers (CUDA / MPS / CPU)
 │   ├── vision_gpu_worker.py           # Persistent Grounding DINO + SAM 2.1 daemon & model preparer
 │   ├── train_yolo_worker.py           # Real Ultralytics YOLO trainer streaming epoch JSON metrics
@@ -299,13 +317,10 @@ Once logged in, open **Vision Runtime & Models** (CPU icon on the left sidebar) 
    *(Server `server.ts` automatically creates database tables on first boot, serves the built `dist/` SPA, and manages the persistent Python GPU daemon.)*
 
 ### Option B — Google Colab (Free/Pro T4, L4, or A100 GPU)
-1. Clone the repository into Colab and install Node.js 22 + dependencies:
-   ```bash
-   npm install
-   pip install -r requirements-gpu.txt
-   ```
-2. Add your PostgreSQL & RustFS `.env` values.
-3. Start the app (`npm run dev`) and expose port `3000` using a tunnel (e.g., `cloudflared tunnel --url http://localhost:3000` or `ngrok http 3000`).
+Launch the ready-to-run notebook directly via the **Open In Colab** badge above (`notebook/DetectAnything_Colab_Runtime.ipynb`), or run manually:
+1. Clone the repository into Colab, install Node.js 22 + `npm install --legacy-peer-deps`, and install `pip install -r requirements-gpu.txt`.
+2. Add your PostgreSQL & RustFS `.env` values in `/content/DetectAnything/.env`.
+3. Build the frontend (`npm run build`), start the production server on port `3000` (`NODE_ENV=production npm start`), and expose it via `pyngrok` or `cloudflared`.
 4. Open **Vision Runtime & Models** in the UI to verify `CUDA` is active, prepare `Grounding DINO Base` + `SAM 2.1`, and run high-speed GPU autodistillation + Ultralytics YOLO training.
 
 ### Option C — CPU Web Host + Remote GPU Worker
