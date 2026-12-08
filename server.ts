@@ -59,6 +59,7 @@ import {
   getPublicRuntimeConfig,
   updateRuntimeConfig,
 } from './src/server/runtimeConfig.ts';
+import { checkHuggingFaceGatedAccess } from './src/server/hfAccess.ts';
 import {
   buildSmartPipelinePlan,
   resolvePipelinePlan,
@@ -350,6 +351,22 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Invalid runtime configuration',
+      });
+    }
+  });
+
+  app.post('/api/vision/hf-access', requireAuth, async (req, res) => {
+    try {
+      const overrideToken =
+        typeof req.body?.hfToken === 'string' ? req.body.hfToken : undefined;
+      const result = await checkHuggingFaceGatedAccess(overrideToken);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to verify Hugging Face gated repo access',
       });
     }
   });

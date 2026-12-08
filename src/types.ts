@@ -346,4 +346,26 @@ export interface VisionSetupStatus {
   updatedAt: number;
 }
 
+export interface HuggingFaceRepoAccessResult {
+  repoId: string;
+  label: string;
+  url: string;
+  fileChecked: string;
+  status: 'approved' | 'pending_or_restricted' | 'invalid_token' | 'no_token' | 'error';
+  httpStatus: number | null;
+  gatedMode: string | null;
+  message: string;
+}
+
+export interface HuggingFaceAccessStatus {
+  hasToken: boolean;
+  tokenSource: 'input' | 'config' | 'cli_cache' | 'none';
+  tokenValid: boolean;
+  username: string | null;
+  fullname: string | null;
+  tokenType: string | null;
+  canReadGatedRepos: boolean | null;
+  checkedAt: string;
+  repos: HuggingFaceRepoAccessResult[];
+}
 

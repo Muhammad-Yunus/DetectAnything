@@ -11,6 +11,9 @@ import {
   UploadCloud,
   Terminal,
   Package,
+  Clock,
+  ExternalLink,
+  ShieldCheck,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type {
@@ -19,6 +22,7 @@ import type {
   HardwareCapabilitiesSnapshot,
   VisionSetupStatus,
   PolygonPoint,
+  HuggingFaceAccessStatus,
 } from '../types';
 
 interface SelfTestResult {
@@ -81,6 +85,10 @@ export function RuntimeModelsView() {
   const [configMsg, setConfigMsg] = useState<string | null>(null);
   const [configErr, setConfigErr] = useState<string | null>(null);
 
+  const [checkingHfAccess, setCheckingHfAccess] = useState(false);
+  const [hfAccess, setHfAccess] = useState<HuggingFaceAccessStatus | null>(null);
+  const [hfAccessErr, setHfAccessErr] = useState<string | null>(null);
+
   const [actionErr, setActionErr] = useState<string | null>(null);
 
   // Self-test state
@@ -113,10 +121,38 @@ export function RuntimeModelsView() {
       setSamModel(res.config.samModel);
       setVisionApiUrl(res.config.visionApiUrl);
       setHasToken(res.config.hasVisionApiToken);
-      setHasHfToken(Boolean(res.config.hasHfToken));
+      const tokenConfigured = Boolean(res.config.hasHfToken);
+      setHasHfToken(tokenConfigured);
+      if (tokenConfigured) {
+        void handleCheckHfAccess('');
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
+    }
+  }
+
+  async function handleCheckHfAccess(overrideToken?: string) {
+    setCheckingHfAccess(true);
+    setHfAccessErr(null);
+    try {
+      const candidate =
+        overrideToken !== undefined ? overrideToken.trim() : hfToken.trim();
+      const res = await apiFetch<HuggingFaceAccessStatus>('/api/vision/hf-access', {
+        method: 'POST',
+        body: JSON.stringify({
+          hfToken: candidate || undefined,
+        }),
+      });
+      setHfAccess(res);
+    } catch (err) {
+      setHfAccessErr(
+        err instanceof Error
+          ? err.message
+          : 'Failed to check Hugging Face gated repo status'
+      );
+    } finally {
+      setCheckingHfAccess(false);
     }
   }
 
@@ -169,10 +205,14 @@ export function RuntimeModelsView() {
       setStatus(res.status);
       setHardware(res.hardware);
       setHasToken(res.config.hasVisionApiToken);
-      setHasHfToken(Boolean(res.config.hasHfToken));
+      const tokenConfigured = Boolean(res.config.hasHfToken);
+      setHasHfToken(tokenConfigured);
       setVisionApiToken('');
       setHfToken('');
       setConfigMsg('Runtime configuration saved and hardware re-probed.');
+      if (tokenConfigured) {
+        void handleCheckHfAccess('');
+      }
     } catch (err) {
       setConfigErr(
         err instanceof Error ? err.message : 'Failed to save runtime settings'
@@ -221,6 +261,7 @@ export function RuntimeModelsView() {
       setStatus(res.status);
       setHardware(res.hardware);
       setConfigMsg('Cleared Hugging Face token.');
+      setHfAccess(null);
     } catch (err) {
       setConfigErr(err instanceof Error ? err.message : 'Failed to clear HF token');
     } finally {
@@ -667,19 +708,162 @@ export function RuntimeModelsView() {
                   </button>
                 )}
               </div>
-              <input
-                type="password"
-                value={hfToken}
-                onChange={(e) => setHfToken(e.target.value)}
-                placeholder={
-                  hasHfToken
-                    ? '•••••••• (leave blank to keep existing)'
-                    : 'hf_... (hanya perlu jika download facebook/sam3 atau sam3.pt)'
-                }
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-[#6927FF] focus:outline-none"
-              />
-              <p className="text-[11px] text-slate-500 mt-1">
-                Meta membatasi repo SAM 3 / SAM 3.1 sebagai <b>gated model</b>. Setujui akses dulu di{' '}
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="password"
+                  value={hfToken}
+                  onChange={(e) => setHfToken(e.target.value)}
+                  placeholder={
+                    hasHfToken
+                      ? '•••••••• (leave blank to keep existing)'
+                      : 'hf_... (hanya perlu jika download facebook/sam3 atau sam3.pt)'
+                  }
+                  className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-[#6927FF] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleCheckHfAccess()}
+                  disabled={checkingHfAccess}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-800 text-xs font-semibold px-3 py-2 transition-colors cursor-pointer shrink-0"
+                >
+                  {checkingHfAccess ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#6927FF]" />
+                  ) : (
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#6927FF]" />
+                  )}
+                  <span>Check SAM 3 / 3.1 Status</span>
+                </button>
+              </div>
+
+              {hfAccessErr && (
+                <div className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-700">
+                  {hfAccessErr}
+                </div>
+              )}
+
+              {hfAccess && (
+                <div className="mt-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200/80 text-xs">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      {!hfAccess.hasToken ? (
+                        <>
+                          <AlertCircle className="w-3.5 h-3.5 text-slate-500" />
+                          <span className="text-slate-700">HF Token belum diatur</span>
+                        </>
+                      ) : hfAccess.tokenValid ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[#0EA5A4]" />
+                          <span className="text-slate-900">
+                            Token Valid{hfAccess.username ? ` (@${hfAccess.username})` : ''}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <AlertCircle className="w-3.5 h-3.5 text-red-600" />
+                          <span className="text-red-700">HF Token Invalid (401)</span>
+                        </>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] text-slate-500 font-mono">
+                      <span>
+                        src:{' '}
+                        {hfAccess.tokenSource === 'input'
+                          ? 'input'
+                          : hfAccess.tokenSource === 'config'
+                          ? 'saved'
+                          : hfAccess.tokenSource === 'cli_cache'
+                          ? 'hf-cli'
+                          : 'none'}
+                      </span>
+                      <a
+                        href="https://huggingface.co/settings/gated-repos"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[#6927FF] hover:underline font-sans font-semibold"
+                      >
+                        <span>HF Gated Status</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  </div>
+
+                  {hfAccess.tokenValid && hfAccess.canReadGatedRepos === false && (
+                    <div className="rounded border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
+                      Token fine-grained kamu belum mengaktifkan izin{' '}
+                      <b>Read access to contents of all public gated repos</b>. Aktifkan di{' '}
+                      <a
+                        href="https://huggingface.co/settings/tokens"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="underline font-semibold"
+                      >
+                        HF Tokens
+                      </a>{' '}
+                      atau gunakan token Read klasik.
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    {hfAccess.repos.map((repo) => {
+                      const isApproved = repo.status === 'approved';
+                      const isPending = repo.status === 'pending_or_restricted';
+                      return (
+                        <div
+                          key={repo.repoId}
+                          className="rounded border border-slate-200 bg-white px-2.5 py-2 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <a
+                                href={repo.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="font-mono font-semibold text-slate-900 hover:text-[#6927FF] hover:underline truncate"
+                              >
+                                {repo.repoId}
+                              </a>
+                              <span className="text-[11px] font-mono text-slate-400">
+                                ({repo.fileChecked})
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 font-mono text-[11px] font-bold shrink-0">
+                              {isApproved ? (
+                                <span className="inline-flex items-center gap-1 text-[#0EA5A4]">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>APPROVED</span>
+                                </span>
+                              ) : isPending ? (
+                                <span className="inline-flex items-center gap-1 text-amber-600">
+                                  <Clock className="w-3.5 h-3.5" />
+                                  <span>PENDING / RESTRICTED</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-red-600">
+                                  <AlertCircle className="w-3.5 h-3.5" />
+                                  <span>
+                                    {repo.status === 'no_token'
+                                      ? 'NO TOKEN'
+                                      : repo.status === 'invalid_token'
+                                      ? 'INVALID TOKEN'
+                                      : 'ERROR'}
+                                  </span>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="text-[11px] text-slate-600 mt-1">
+                            {repo.message}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-500 mt-1.5">
+                Meta membatasi repo SAM 3 / SAM 3.1 sebagai <b>gated model</b>. Ajukan &amp; pantau persetujuan di{' '}
                 <a
                   href="https://huggingface.co/facebook/sam3"
                   target="_blank"
@@ -687,8 +871,8 @@ export function RuntimeModelsView() {
                   className="text-[#6927FF] underline"
                 >
                   facebook/sam3
-                </a>{' '}
-                (untuk <code>facebook/sam3</code> &amp; <code>sam3.pt</code>) atau{' '}
+                </a>
+                ,{' '}
                 <a
                   href="https://huggingface.co/facebook/sam3.1"
                   target="_blank"
@@ -696,8 +880,17 @@ export function RuntimeModelsView() {
                   className="text-[#6927FF] underline"
                 >
                   facebook/sam3.1
-                </a>{' '}
-                (untuk <code>sam3.1_multiplex.pt</code>), lalu buat token Read di{' '}
+                </a>
+                , atau{' '}
+                <a
+                  href="https://huggingface.co/settings/gated-repos"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[#6927FF] underline"
+                >
+                  Gated Repos Status
+                </a>
+                , lalu buat token Read di{' '}
                 <a
                   href="https://huggingface.co/settings/tokens"
                   target="_blank"
