@@ -66,8 +66,23 @@ def pick_sam_model_id(device: str) -> str:
 
 
 def get_hf_token() -> Optional[str]:
+    from pathlib import Path
+
     tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN") or "").strip()
-    return tok or None
+    if tok:
+        return tok
+    for tok_file in [
+        Path.home() / ".cache" / "huggingface" / "token",
+        Path.home() / ".huggingface" / "token",
+    ]:
+        try:
+            if tok_file.exists():
+                val = tok_file.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+    return None
 
 
 def is_sam3_id(model_id: str) -> bool:
@@ -88,26 +103,35 @@ def resolve_sam3_pt_path(sam_id: str) -> str:
         if p.exists():
             return str(p)
 
+    repo_id = "facebook/sam3.1" if "3.1" in cand_name else "facebook/sam3"
+    hf_token = get_hf_token()
+
     # Download gated SAM 3 weights via huggingface_hub using HF_TOKEN
     try:
         from huggingface_hub import hf_hub_download  # type: ignore
 
-        repo_id = "facebook/sam3.1" if "3.1" in cand_name else "facebook/sam3"
         target_dir = Path.cwd() / ".model-cache" / "sam3"
         target_dir.mkdir(parents=True, exist_ok=True)
         downloaded = hf_hub_download(
             repo_id=repo_id,
             filename=cand_name,
             local_dir=str(target_dir),
-            token=get_hf_token(),
+            token=hf_token,
         )
         return str(downloaded)
     except Exception as exc:
-        msg = str(exc)
-        if "401" in msg or "403" in msg or "gated" in msg.lower() or "token" in msg.lower():
+        msg = " ".join(str(exc).split())
+        if "401" in msg or "403" in msg or "gated" in msg.lower() or "unauthorized" in msg.lower():
+            if not hf_token:
+                raise RuntimeError(
+                    f"HF_TOKEN is missing for gated {repo_id}/{cand_name}. "
+                    f"1) Click 'Agree and access repository' at https://huggingface.co/{repo_id} , "
+                    f"2) Create a Read token at https://huggingface.co/settings/tokens and paste it into HF_TOKEN in Vision Runtime & Models, "
+                    f"3) Click Save & Apply (or choose sam2.1_l.pt which needs no token)."
+                ) from exc
             raise RuntimeError(
-                f"Cannot download {cand_name} from Hugging Face ({msg[:140]}). "
-                "Accept the facebook/sam3 license on Hugging Face and paste HF_TOKEN in Vision Runtime & Models, or select sam2.1_l.pt."
+                f"Hugging Face rejected HF_TOKEN for https://huggingface.co/{repo_id} ({cand_name}). "
+                f"Ensure this exact repo (https://huggingface.co/{repo_id}) has been approved on your Hugging Face account and the token has Read access."
             ) from exc
         raise
 
@@ -365,10 +389,16 @@ class GpuVisionEngine:
                         "Click 'Install GPU Python Deps (pip)' to upgrade transformers, or choose sam3.pt / sam2.1_l.pt."
                     ) from exc
                 except Exception as exc:
-                    msg = str(exc)
-                    if "401" in msg or "403" in msg or "gated" in msg.lower():
+                    msg = " ".join(str(exc).split())
+                    if "401" in msg or "403" in msg or "gated" in msg.lower() or "unauthorized" in msg.lower():
+                        if not hf_token:
+                            raise RuntimeError(
+                                f"HF_TOKEN is missing for gated https://huggingface.co/{self.sam_model_id}. "
+                                f"Accept access at https://huggingface.co/{self.sam_model_id}, paste your Read token into HF_TOKEN in Vision Runtime & Models, or select sam2.1_l.pt."
+                            ) from exc
                         raise RuntimeError(
-                            f"Access denied for {self.sam_model_id}. Accept the facebook/sam3 license on Hugging Face and set HF_TOKEN in Vision Runtime & Models."
+                            f"Hugging Face rejected HF_TOKEN for https://huggingface.co/{self.sam_model_id}. "
+                            f"Ensure you clicked 'Agree and access repository' on https://huggingface.co/{self.sam_model_id} and your token has Read access."
                         ) from exc
                     raise
 

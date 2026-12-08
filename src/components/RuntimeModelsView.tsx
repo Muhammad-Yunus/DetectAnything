@@ -245,7 +245,33 @@ export function RuntimeModelsView() {
 
   async function handlePrepareModels(target: 'auto' | 'gpu' | 'onnx', needSam: boolean) {
     setActionErr(null);
+    setConfigErr(null);
     try {
+      // Save any pending runtime settings (including SAM_MODEL & HF_TOKEN) before starting download
+      const saveRes = await apiFetch<{
+        ok: boolean;
+        config: RuntimeConfigSnapshot;
+        status: VisionEngineStatus;
+        hardware: HardwareCapabilitiesSnapshot;
+      }>('/api/vision/runtime', {
+        method: 'PUT',
+        body: JSON.stringify({
+          pythonBin,
+          visionDevice,
+          gdinoModel,
+          samModel,
+          visionApiUrl,
+          visionApiToken: visionApiToken || undefined,
+          hfToken: hfToken || undefined,
+        }),
+      });
+      setStatus(saveRes.status);
+      setHardware(saveRes.hardware);
+      setHasToken(saveRes.config.hasVisionApiToken);
+      setHasHfToken(Boolean(saveRes.config.hasHfToken));
+      if (hfToken) setHfToken('');
+      if (visionApiToken) setVisionApiToken('');
+
       const res = await apiFetch<{ ok: boolean; setup: VisionSetupStatus }>(
         '/api/vision/prepare',
         {
@@ -653,7 +679,34 @@ export function RuntimeModelsView() {
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-[#6927FF] focus:outline-none"
               />
               <p className="text-[11px] text-slate-500 mt-1">
-                Meta membatasi repo <code>facebook/sam3</code> sebagai gated model. Setujui akses di Hugging Face lalu isi token di sini sebelum Prepare/Download SAM 3.
+                Meta membatasi repo SAM 3 / SAM 3.1 sebagai <b>gated model</b>. Setujui akses dulu di{' '}
+                <a
+                  href="https://huggingface.co/facebook/sam3"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[#6927FF] underline"
+                >
+                  facebook/sam3
+                </a>{' '}
+                (untuk <code>facebook/sam3</code> &amp; <code>sam3.pt</code>) atau{' '}
+                <a
+                  href="https://huggingface.co/facebook/sam3.1"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[#6927FF] underline"
+                >
+                  facebook/sam3.1
+                </a>{' '}
+                (untuk <code>sam3.1_multiplex.pt</code>), lalu buat token Read di{' '}
+                <a
+                  href="https://huggingface.co/settings/tokens"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[#6927FF] underline"
+                >
+                  HF Tokens
+                </a>
+                .
               </p>
             </div>
 
