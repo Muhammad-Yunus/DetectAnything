@@ -11,10 +11,40 @@ import {
 } from '@aws-sdk/client-s3';
 
 const LOCAL_RUSTFS_ROOT = path.resolve(process.cwd(), '.rustfs-local');
-const DEFAULT_BUCKET = process.env.RUSTFS_BUCKET || 'detectanything';
+
+function normalizeRemoteBucket(raw: string | undefined): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || /[:/\s]/.test(trimmed)) {
+    return 'detectanything';
+  }
+  const clean = trimmed.toLowerCase().replace(/[^a-z0-9.-]/g, '-').replace(/^-+|-+$/g, '');
+  return clean.length >= 3 && clean.length <= 63 ? clean : 'detectanything';
+}
+
+const DEFAULT_BUCKET = normalizeRemoteBucket(process.env.RUSTFS_BUCKET);
 
 let s3Client: S3Client | null = null;
 let bucketVerified = false;
+
+export class StorageNotFoundError extends Error {
+  code = 'ENOENT';
+  constructor(message: string) {
+    super(message);
+    this.name = 'StorageNotFoundError';
+  }
+}
+
+export function isStorageNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if (err instanceof StorageNotFoundError) return true;
+  const rec = err as { code?: unknown; name?: unknown; $metadata?: { httpStatusCode?: number } };
+  return (
+    rec.code === 'ENOENT' ||
+    rec.name === 'NoSuchKey' ||
+    rec.name === 'NotFound' ||
+    rec.$metadata?.httpStatusCode === 404
+  );
+}
 
 export function isRustfsRemoteConfigured(): boolean {
   return Boolean(
@@ -82,19 +112,20 @@ export async function putStorageObject(
   bucket: string = DEFAULT_BUCKET
 ): Promise<StoredObjectResult> {
   const client = getS3Client();
+  const s3Bucket = normalizeRemoteBucket(bucket);
   if (client) {
     try {
-      await ensureBucket(bucket);
+      await ensureBucket(s3Bucket);
       const res = await client.send(
         new PutObjectCommand({
-          Bucket: bucket,
+          Bucket: s3Bucket,
           Key: key,
           Body: body,
           ContentType: contentType,
         })
       );
       return {
-        bucket,
+        bucket: s3Bucket,
         key,
         backend: 'rustfs',
         etag: res.ETag || crypto.createHash('md5').update(body).digest('hex'),
@@ -108,16 +139,39 @@ export async function putStorageObject(
     }
   }
 
-  const targetPath = resolveSafeLocalPath(bucket, key);
+  const targetBucket = bucket || DEFAULT_BUCKET;
+  const targetPath = resolveSafeLocalPath(targetBucket, key);
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
   await fs.writeFile(targetPath, body);
   return {
-    bucket,
+    bucket: targetBucket,
     key,
     backend: 'local-rustfs',
     etag: crypto.createHash('md5').update(body).digest('hex'),
     sizeBytes: body.length,
   };
+}
+
+async function readRemoteObject(
+  client: S3Client,
+  bucket: string,
+  key: string
+): Promise<Buffer> {
+  const res = await client.send(
+    new GetObjectCommand({
+      Bucket: bucket,
+      Key: key,
+    })
+  );
+  if (!res.Body) {
+    throw new StorageNotFoundError(`Empty response body for key ${key}`);
+  }
+  const chunks: Uint8Array[] = [];
+  const stream = res.Body as AsyncIterable<Uint8Array>;
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
 }
 
 export async function getStorageObject(
@@ -126,29 +180,46 @@ export async function getStorageObject(
   preferredBackend?: string
 ): Promise<Buffer> {
   const client = getS3Client();
+  const remoteBuckets = Array.from(
+    new Set([normalizeRemoteBucket(bucket), DEFAULT_BUCKET].filter(Boolean))
+  );
+
+  // 1. Try remote RustFS S3 first when it was stored remotely
   if (client && preferredBackend !== 'local-rustfs') {
-    try {
-      const res = await client.send(
-        new GetObjectCommand({
-          Bucket: bucket,
-          Key: key,
-        })
-      );
-      if (res.Body) {
-        const chunks: Uint8Array[] = [];
-        const stream = res.Body as AsyncIterable<Uint8Array>;
-        for await (const chunk of stream) {
-          chunks.push(chunk);
-        }
-        return Buffer.concat(chunks);
+    for (const rb of remoteBuckets) {
+      try {
+        return await readRemoteObject(client, rb, key);
+      } catch {
+        // Try next bucket or local store
       }
-    } catch {
-      // Fall back to local store if object was written locally
     }
   }
 
-  const targetPath = resolveSafeLocalPath(bucket, key);
-  return fs.readFile(targetPath);
+  // 2. Try local .rustfs-local store across requested and default buckets
+  const localBuckets = Array.from(new Set([bucket, DEFAULT_BUCKET].filter(Boolean)));
+  for (const lb of localBuckets) {
+    try {
+      const targetPath = resolveSafeLocalPath(lb, key);
+      return await fs.readFile(targetPath);
+    } catch (err) {
+      if (!isStorageNotFoundError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  // 3. Last resort: if preferredBackend was 'local-rustfs' but local cache was evicted while remote S3 exists
+  if (client && preferredBackend === 'local-rustfs') {
+    for (const rb of remoteBuckets) {
+      try {
+        return await readRemoteObject(client, rb, key);
+      } catch {
+        // Not on remote either
+      }
+    }
+  }
+
+  throw new StorageNotFoundError(`Storage object not found: ${key}`);
 }
 
 export async function deleteStorageObject(
@@ -161,7 +232,7 @@ export async function deleteStorageObject(
     try {
       await client.send(
         new DeleteObjectCommand({
-          Bucket: bucket,
+          Bucket: normalizeRemoteBucket(bucket),
           Key: key,
         })
       );

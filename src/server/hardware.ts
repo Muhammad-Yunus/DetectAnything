@@ -116,18 +116,25 @@ if importlib.util.find_spec("torch") is not None:
 try:
   hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
   hub_dir = hf_home / "hub" / ("models--" + gd_id.replace("/", "--"))
-  if hub_dir.exists() and any(hub_dir.rglob("*.safetensors")) or (hub_dir.exists() and any(hub_dir.rglob("*.bin"))):
+  if (hub_dir.exists() and any(hub_dir.rglob("*.safetensors"))) or (hub_dir.exists() and any(hub_dir.rglob("*.bin"))):
     info["gdinoCached"] = True
 except Exception:
   pass
 
 try:
   vram = info["vramGb"]
-  sam_file = sam_env if (sam_env and sam_env.lower() != "auto") else ("sam2.1_l.pt" if (vram is not None and vram >= 11.0) else "sam2.1_b.pt")
-  if Path(sam_file).exists():
+  mps_ok = bool(info["mpsAvailable"])
+  hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+  sam_file = sam_env if (sam_env and sam_env.lower() != "auto") else ("sam2.1_l.pt" if (mps_ok or (vram is not None and vram >= 4.0)) else "sam2.1_b.pt")
+  if "/" in sam_file:
+    sam_hub = hf_home / "hub" / ("models--" + sam_file.replace("/", "--"))
+    if (sam_hub.exists() and any(sam_hub.rglob("*.safetensors"))) or (sam_hub.exists() and any(sam_hub.rglob("*.bin"))) or (sam_hub.exists() and any(sam_hub.rglob("*.pt"))):
+      info["samCached"] = True
+  elif Path(sam_file).exists():
     info["samCached"] = True
   else:
     for p in [
+      Path.cwd() / ".model-cache" / "sam3" / sam_file,
       Path.home() / ".config" / "Ultralytics" / sam_file,
       Path.home() / ".cache" / "ultralytics" / sam_file,
     ]:
@@ -140,10 +147,10 @@ except Exception:
 print(json.dumps(info))
 `.trim();
 
-function pickSamModel(vramGb: number | null): string {
+function pickSamModel(vramGb: number | null, mpsAvailable = false): string {
   const override = (process.env.SAM_MODEL || '').trim();
   if (override && override.toLowerCase() !== 'auto') return override;
-  if (vramGb !== null && vramGb >= 11) return 'sam2.1_l.pt';
+  if (mpsAvailable || (vramGb !== null && vramGb >= 4)) return 'sam2.1_l.pt';
   return 'sam2.1_b.pt';
 }
 
@@ -177,7 +184,7 @@ async function runProbe(): Promise<HardwareCapabilities> {
     gpuVisionReady: false,
     yoloTrainReady: false,
     recommendedDetectionModel: pickGdModel(),
-    recommendedSamModel: pickSamModel(null),
+    recommendedSamModel: pickSamModel(null, false),
     gpuModelsCached: { gdino: false, sam: false },
     probeError: null,
   };
@@ -257,7 +264,7 @@ async function runProbe(): Promise<HardwareCapabilities> {
           ultralyticsAvailable &&
           (hasGpuAccel || allowCpuYoloTrain),
         recommendedDetectionModel: pickGdModel(),
-        recommendedSamModel: pickSamModel(vramGb),
+        recommendedSamModel: pickSamModel(vramGb, mpsAvailable),
         gpuModelsCached: {
           gdino: Boolean(parsed.gdinoCached),
           sam: Boolean(parsed.samCached),

@@ -302,6 +302,7 @@ export interface RuntimeConfigSnapshot {
   samModel: string;
   visionApiUrl: string;
   hasVisionApiToken: boolean;
+  hasHfToken?: boolean;
 }
 
 export interface HardwareCapabilitiesSnapshot {

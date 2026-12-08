@@ -212,7 +212,7 @@ flowchart TB
 ### Key Architectural Decisions
 - **Task-Aware Vision Routing (Zero LLM)**:
   - **Object Detection** projects execute **Grounding DINO only** for fast bounding boxes without unnecessary mask overhead.
-  - **Instance Segmentation** projects pair **Grounding DINO** box prompts with **SAM 2.1** (`sam2.1_l.pt` on ≥ 11 GB VRAM GPUs, `sam2.1_b.pt` on ≤ 11 GB VRAM) or **SlimSAM ONNX** on CPU, refined via BFS connected-components contour filtering.
+  - **Instance Segmentation** projects support **SAM 3** (`facebook/sam3` / `sam3.pt` Promptable Concept Segmentation in FP16 ~4 GB VRAM, easily fitting on Colab T4 & ≥ 6 GB GPUs) or pair **Grounding DINO** box prompts with **SAM 2.1** (`sam2.1_l.pt` on ≥ 4 GB VRAM / MPS, `sam2.1_b.pt` on < 4 GB VRAM) and **SlimSAM ONNX** on CPU, refined via BFS connected-components contour filtering.
 - **Persistent Python GPU Daemon**: `python/vision_gpu_worker.py --daemon` keeps model weights warm in VRAM across batches so consecutive images process without cold-start reloads.
 - **Non-Blocking Setup & Chunking**: `pip install` and HuggingFace/Ultralytics model downloads run as background jobs polled via `/api/vision/setup-status`, and batch autodistill adapts chunk size (`6` on GPU, `1` on CPU) to avoid reverse-proxy 504 timeouts.
 - **S3-Native Dataset Storage**: Raw frames, preprocessed/augmented versions, dataset manifests, exported YOLO ZIPs, and trained `best.pt` checkpoints are stored in **RustFS S3** (falling back seamlessly to `.rustfs-local/` if no remote endpoint is configured).
@@ -321,7 +321,7 @@ Launch the ready-to-run notebook directly via the **Open In Colab** badge above 
 1. Clone the repository into Colab, install Node.js 22 + `npm install --legacy-peer-deps`, and install `pip install -r requirements-gpu.txt`.
 2. Add your PostgreSQL & RustFS `.env` values in `/content/DetectAnything/.env`.
 3. Build the frontend (`npm run build`), start the production server on port `3000` (`NODE_ENV=production npm start`), and expose it via `pyngrok` or `cloudflared`.
-4. Open **Vision Runtime & Models** in the UI to verify `CUDA` is active, prepare `Grounding DINO Base` + `SAM 2.1`, and run high-speed GPU autodistillation + Ultralytics YOLO training.
+4. Open **Vision Runtime & Models** in the UI to verify `CUDA` is active, choose **SAM 3** (`facebook/sam3` / `sam3.pt` + optional `HF_TOKEN`) or **Grounding DINO Base + SAM 2.1 Large**, prepare weights, and run GPU autodistillation + Ultralytics YOLO training.
 
 ### Option C — CPU Web Host + Remote GPU Worker
 If your web frontend/API is hosted on a CPU-only container (e.g. Cloud Run / VPS), you can still offload heavy autodistillation by hosting a remote vision endpoint and setting:

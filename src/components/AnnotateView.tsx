@@ -114,16 +114,21 @@ export function AnnotateView({
       const status = await apiFetch<VisionEngineStatus>('/api/vision/status');
       setVisionStatus(status);
 
+      const isSam3Active = (status.segmentationModel || '').toLowerCase().includes('sam3');
       const needsOnnxPrepare = status.mode === 'local-onnx' && !status.modelsCached;
       const needsGpuPrepare =
         status.mode === 'python-gpu' &&
-        (!status.gpuModelsCached?.gdino || (isSegmentation && !status.gpuModelsCached?.sam));
+        (isSegmentation && isSam3Active
+          ? !status.gpuModelsCached?.sam
+          : !status.gpuModelsCached?.gdino || (isSegmentation && !status.gpuModelsCached?.sam));
 
       if (needsOnnxPrepare || needsGpuPrepare) {
         const target = needsGpuPrepare ? 'gpu' : 'onnx';
         setAutodistillProgress(
           isSegmentation
-            ? `Downloading Grounding DINO + ${needsGpuPrepare ? 'SAM' : 'SlimSAM'} weights...`
+            ? isSam3Active && needsGpuPrepare
+              ? `Downloading SAM 3 (${status.segmentationModel}) weights...`
+              : `Downloading Grounding DINO + ${needsGpuPrepare ? 'SAM' : 'SlimSAM'} weights...`
             : 'Downloading Grounding DINO weights...'
         );
         await apiFetch('/api/vision/prepare', {

@@ -5,7 +5,8 @@
 
 torch>=2.3.0
 torchvision>=0.18.0
-transformers>=4.44.0
+transformers>=4.51.0
+huggingface_hub>=0.26.0
 accelerate>=0.33.0
 ultralytics>=8.3.20
 opencv-python-headless>=4.10.0

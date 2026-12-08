@@ -57,10 +57,59 @@ def pick_sam_model_id(device: str) -> str:
     override = (os.environ.get("SAM_MODEL") or "").strip()
     if override and override.lower() != "auto":
         return override
+    if device == "mps":
+        return "sam2.1_l.pt"
     vram = get_vram_gb(device)
-    if vram is not None and vram >= 11.0:
+    if vram is not None and vram >= 4.0:
         return "sam2.1_l.pt"
     return "sam2.1_b.pt"
+
+
+def get_hf_token() -> Optional[str]:
+    tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN") or "").strip()
+    return tok or None
+
+
+def is_sam3_id(model_id: str) -> bool:
+    return "sam3" in (model_id or "").lower()
+
+
+def resolve_sam3_pt_path(sam_id: str) -> str:
+    from pathlib import Path
+
+    cand_name = os.path.basename(sam_id)
+    local_candidates = [
+        Path(sam_id),
+        Path.cwd() / ".model-cache" / "sam3" / cand_name,
+        Path.home() / ".config" / "Ultralytics" / cand_name,
+        Path.home() / ".cache" / "ultralytics" / cand_name,
+    ]
+    for p in local_candidates:
+        if p.exists():
+            return str(p)
+
+    # Download gated SAM 3 weights via huggingface_hub using HF_TOKEN
+    try:
+        from huggingface_hub import hf_hub_download  # type: ignore
+
+        repo_id = "facebook/sam3.1" if "3.1" in cand_name else "facebook/sam3"
+        target_dir = Path.cwd() / ".model-cache" / "sam3"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        downloaded = hf_hub_download(
+            repo_id=repo_id,
+            filename=cand_name,
+            local_dir=str(target_dir),
+            token=get_hf_token(),
+        )
+        return str(downloaded)
+    except Exception as exc:
+        msg = str(exc)
+        if "401" in msg or "403" in msg or "gated" in msg.lower() or "token" in msg.lower():
+            raise RuntimeError(
+                f"Cannot download {cand_name} from Hugging Face ({msg[:140]}). "
+                "Accept the facebook/sam3 license on Hugging Face and paste HF_TOKEN in Vision Runtime & Models, or select sam2.1_l.pt."
+            ) from exc
+        raise
 
 
 def match_label_to_class_index(raw_label: str, classes: List[Dict[str, str]]) -> int:
@@ -268,16 +317,19 @@ class GpuVisionEngine:
         self.sam_backend: Optional[str] = None
         self.sam_model: Any = None
         self.sam_processor: Any = None
+        self.sam3_predictor_cls: Any = None
+        self.sam3_pt_path: Optional[str] = None
 
     def ensure_gdino(self) -> None:
         if self.gd_model is not None and self.gd_processor is not None:
             return
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
 
+        hf_token = get_hf_token()
         with contextlib.redirect_stdout(sys.stderr):
-            self.gd_processor = AutoProcessor.from_pretrained(self.gd_model_id)
+            self.gd_processor = AutoProcessor.from_pretrained(self.gd_model_id, token=hf_token)
             self.gd_model = AutoModelForZeroShotObjectDetection.from_pretrained(
-                self.gd_model_id
+                self.gd_model_id, token=hf_token
             )
             self.gd_model.to(self.device)
             if self.dtype == torch.float16:
@@ -285,12 +337,74 @@ class GpuVisionEngine:
             self.gd_model.eval()
 
     def ensure_sam(self) -> None:
-        if self.sam_model is not None:
+        if self.sam_model is not None or self.sam3_predictor_cls is not None:
             return
 
+        hf_token = get_hf_token()
         with contextlib.redirect_stdout(sys.stderr):
-            # Prefer Ultralytics SAM 2.1 when installed
-            if importlib.util.find_spec("ultralytics") is not None:
+            # 1. Hugging Face SAM 3 (Promptable Concept Segmentation: facebook/sam3)
+            if "/" in self.sam_model_id and is_sam3_id(self.sam_model_id):
+                try:
+                    from transformers import Sam3Model, Sam3Processor  # type: ignore
+
+                    self.sam_processor = Sam3Processor.from_pretrained(
+                        self.sam_model_id, token=hf_token
+                    )
+                    load_kwargs: Dict[str, Any] = {"token": hf_token}
+                    if self.dtype == torch.float16:
+                        load_kwargs["torch_dtype"] = torch.float16
+                    self.sam_model = Sam3Model.from_pretrained(
+                        self.sam_model_id, **load_kwargs
+                    ).to(self.device)
+                    self.sam_model.eval()
+                    self.sam_backend = "transformers-sam3-pcs"
+                    return
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "Installed transformers package does not include Sam3Model yet. "
+                        "Click 'Install GPU Python Deps (pip)' to upgrade transformers, or choose sam3.pt / sam2.1_l.pt."
+                    ) from exc
+                except Exception as exc:
+                    msg = str(exc)
+                    if "401" in msg or "403" in msg or "gated" in msg.lower():
+                        raise RuntimeError(
+                            f"Access denied for {self.sam_model_id}. Accept the facebook/sam3 license on Hugging Face and set HF_TOKEN in Vision Runtime & Models."
+                        ) from exc
+                    raise
+
+            # 2. Ultralytics SAM 3 (.pt weight + SAM3SemanticPredictor or SAM box fallback)
+            if is_sam3_id(self.sam_model_id) and self.sam_model_id.endswith(".pt"):
+                resolved_pt = resolve_sam3_pt_path(self.sam_model_id)
+                self.sam3_pt_path = resolved_pt
+                if importlib.util.find_spec("ultralytics") is not None:
+                    try:
+                        from ultralytics.models.sam import SAM3SemanticPredictor  # type: ignore
+
+                        sam_device: Any = 0 if self.device == "cuda" else self.device
+                        overrides = dict(
+                            conf=0.25,
+                            task="segment",
+                            mode="predict",
+                            model=resolved_pt,
+                            half=(self.device == "cuda"),
+                            device=sam_device,
+                            verbose=False,
+                        )
+                        self.sam_model = SAM3SemanticPredictor(overrides=overrides)
+                        self.sam_backend = "ultralytics-sam3-pcs"
+                        return
+                    except Exception as exc:
+                        print(f"[VisionGPU] SAM3SemanticPredictor init warning, trying SAM(): {exc}", file=sys.stderr)
+                        from ultralytics import SAM  # type: ignore
+
+                        self.sam_model = SAM(resolved_pt)
+                        self.sam_backend = "ultralytics-sam"
+                        return
+
+            # 3. Ultralytics SAM 2.1 / SAM 1 when installed
+            if importlib.util.find_spec("ultralytics") is not None and (
+                self.sam_model_id.endswith(".pt") or "/" not in self.sam_model_id
+            ):
                 try:
                     from ultralytics import SAM  # type: ignore
 
@@ -300,12 +414,16 @@ class GpuVisionEngine:
                 except Exception as exc:
                     print(f"[VisionGPU] Ultralytics SAM fallback warning: {exc}", file=sys.stderr)
 
-            # Fallback to HuggingFace SamModel (ViT-Large / ViT-Base)
+            # 4. Fallback to HuggingFace SamModel (ViT-Large / ViT-Base)
             from transformers import SamModel, SamProcessor
 
-            hf_sam_id = os.environ.get("HF_SAM_MODEL") or "facebook/sam-vit-large"
-            self.sam_processor = SamProcessor.from_pretrained(hf_sam_id)
-            self.sam_model = SamModel.from_pretrained(hf_sam_id).to(self.device)
+            hf_sam_id = (
+                self.sam_model_id
+                if "/" in self.sam_model_id
+                else (os.environ.get("HF_SAM_MODEL") or "facebook/sam-vit-large")
+            )
+            self.sam_processor = SamProcessor.from_pretrained(hf_sam_id, token=hf_token)
+            self.sam_model = SamModel.from_pretrained(hf_sam_id, token=hf_token).to(self.device)
             if self.dtype == torch.float16:
                 self.sam_model.half()
             self.sam_model.eval()
@@ -476,11 +594,159 @@ class GpuVisionEngine:
             )
         return detections
 
+    def segment_with_sam3_pcs(
+        self,
+        file_path: str,
+        pil_img: Image.Image,
+        classes: List[Dict[str, str]],
+        threshold: float = 0.28,
+    ) -> List[Dict[str, Any]]:
+        self.ensure_sam()
+        img_w, img_h = pil_img.size
+        candidates: List[Dict[str, Any]] = []
+
+        if self.sam_backend == "transformers-sam3-pcs":
+            for cls_idx, cls in enumerate(classes):
+                prompt = (cls.get("prompt") or cls.get("name") or "object").strip().rstrip(".")
+                if not prompt:
+                    continue
+                inputs = self.sam_processor(images=pil_img, text=prompt, return_tensors="pt")
+                moved: Dict[str, Any] = {}
+                for k, v in inputs.items():
+                    if torch.is_tensor(v):
+                        if v.is_floating_point() and self.dtype == torch.float16:
+                            moved[k] = v.to(device=self.device, dtype=torch.float16)
+                        else:
+                            moved[k] = v.to(device=self.device)
+                    else:
+                        moved[k] = v
+
+                with torch.inference_mode():
+                    if self.device == "cuda":
+                        with torch.amp.autocast("cuda", dtype=torch.float16):
+                            outputs = self.sam_model(**moved)
+                    else:
+                        outputs = self.sam_model(**moved)
+
+                orig_sizes = moved.get("original_sizes")
+                target_sizes = orig_sizes.tolist() if orig_sizes is not None else [(img_h, img_w)]
+                res_list = self.sam_processor.post_process_instance_segmentation(
+                    outputs,
+                    threshold=threshold,
+                    mask_threshold=0.5,
+                    target_sizes=target_sizes,
+                )
+                first = res_list[0] if res_list else {}
+                raw_masks = first.get("masks", [])
+                raw_boxes = first.get("boxes", [])
+                raw_scores = first.get("scores", [])
+
+                for m_idx in range(len(raw_scores)):
+                    score = float(raw_scores[m_idx].item() if hasattr(raw_scores[m_idx], "item") else raw_scores[m_idx])
+                    box_arr = raw_boxes[m_idx].tolist() if hasattr(raw_boxes[m_idx], "tolist") else raw_boxes[m_idx]
+                    mask_arr = (
+                        raw_masks[m_idx].detach().cpu().numpy()
+                        if hasattr(raw_masks[m_idx], "detach")
+                        else np.asarray(raw_masks[m_idx])
+                    )
+                    x1 = max(0.0, min(float(img_w - 1), float(box_arr[0])))
+                    y1 = max(0.0, min(float(img_h - 1), float(box_arr[1])))
+                    x2 = max(x1 + 2.0, min(float(img_w), float(box_arr[2])))
+                    y2 = max(y1 + 2.0, min(float(img_h), float(box_arr[3])))
+                    candidates.append(
+                        {
+                            "classId": cls_idx,
+                            "className": cls.get("name") or prompt,
+                            "confidence": round(min(0.99, max(0.10, score)), 3),
+                            "x1": x1,
+                            "y1": y1,
+                            "x2": x2,
+                            "y2": y2,
+                            "mask": mask_arr,
+                        }
+                    )
+
+        elif self.sam_backend == "ultralytics-sam3-pcs":
+            with contextlib.redirect_stdout(sys.stderr):
+                if hasattr(self.sam_model, "overrides") and isinstance(self.sam_model.overrides, dict):
+                    self.sam_model.overrides["conf"] = threshold
+                self.sam_model.set_image(file_path)
+                for cls_idx, cls in enumerate(classes):
+                    prompt = (cls.get("prompt") or cls.get("name") or "object").strip().rstrip(".")
+                    if not prompt:
+                        continue
+                    sam_res = self.sam_model(text=[prompt])
+                    if not sam_res:
+                        continue
+                    r0 = sam_res[0]
+                    masks_obj = getattr(r0, "masks", None)
+                    boxes_obj = getattr(r0, "boxes", None)
+                    if masks_obj is None or masks_obj.data is None:
+                        continue
+                    masks_np = masks_obj.data.detach().cpu().numpy()
+                    xyxy_np = (
+                        boxes_obj.xyxy.detach().cpu().numpy()
+                        if boxes_obj is not None and getattr(boxes_obj, "xyxy", None) is not None
+                        else None
+                    )
+                    conf_np = (
+                        boxes_obj.conf.detach().cpu().numpy()
+                        if boxes_obj is not None and getattr(boxes_obj, "conf", None) is not None
+                        else None
+                    )
+                    for m_idx in range(len(masks_np)):
+                        mask_arr = masks_np[m_idx]
+                        score = float(conf_np[m_idx]) if conf_np is not None and m_idx < len(conf_np) else max(threshold, 0.8)
+                        if xyxy_np is not None and m_idx < len(xyxy_np):
+                            x1, y1, x2, y2 = [float(v) for v in xyxy_np[m_idx]]
+                        else:
+                            ys, xs = np.nonzero(mask_arr > 0)
+                            if len(xs) == 0:
+                                continue
+                            x1, y1, x2, y2 = float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())
+                        candidates.append(
+                            {
+                                "classId": cls_idx,
+                                "className": cls.get("name") or prompt,
+                                "confidence": round(min(0.99, max(0.10, score)), 3),
+                                "x1": max(0.0, min(float(img_w - 1), x1)),
+                                "y1": max(0.0, min(float(img_h - 1), y1)),
+                                "x2": max(x1 + 2.0, min(float(img_w), x2)),
+                                "y2": max(y1 + 2.0, min(float(img_h), y2)),
+                                "mask": mask_arr,
+                            }
+                        )
+
+        kept = filter_boxes(candidates)
+        detections: List[Dict[str, Any]] = []
+        for item in kept:
+            bbox_norm, poly_pts = clean_mask_and_contour(item["mask"], img_w, img_h, item)
+            detections.append(
+                {
+                    "classId": item["classId"],
+                    "className": item["className"],
+                    "confidence": item["confidence"],
+                    "x": bbox_norm["x"],
+                    "y": bbox_norm["y"],
+                    "w": bbox_norm["w"],
+                    "h": bbox_norm["h"],
+                    "points": poly_pts,
+                }
+            )
+        return detections
+
     def infer_batch(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
         images = cmd.get("images") or []
         classes = cmd.get("classes") or []
         need_masks = bool(cmd.get("need_masks"))
         threshold = float(cmd.get("threshold") or 0.28)
+        use_sam3_native = need_masks and is_sam3_id(self.sam_model_id)
+
+        if use_sam3_native:
+            self.ensure_sam()
+            use_sam3_pcs = self.sam_backend in ("transformers-sam3-pcs", "ultralytics-sam3-pcs")
+        else:
+            use_sam3_pcs = False
 
         out_results: List[Dict[str, Any]] = []
         for item in images:
@@ -489,6 +755,11 @@ class GpuVisionEngine:
             with Image.open(file_path) as raw_pil:
                 pil_img = ImageOps.exif_transpose(raw_pil).convert("RGB")
             img_w, img_h = pil_img.size
+
+            if use_sam3_pcs:
+                dets = self.segment_with_sam3_pcs(file_path, pil_img, classes, threshold=threshold)
+                out_results.append({"imageId": image_id, "detections": dets})
+                continue
 
             boxes = self.detect_boxes(pil_img, classes, threshold=threshold)
             if not need_masks:
@@ -520,11 +791,12 @@ class GpuVisionEngine:
                 dets = self.segment_boxes(file_path, pil_img, boxes)
                 out_results.append({"imageId": image_id, "detections": dets})
 
-        engine_name = (
-            f"{self.gd_model_id.split('/')[-1]} + {self.sam_model_id} ({self.device.upper()})"
-            if need_masks
-            else f"{self.gd_model_id.split('/')[-1]} ({self.device.upper()})"
-        )
+        if use_sam3_pcs:
+            engine_name = f"SAM 3 ({self.sam_model_id}) ({self.device.upper()})"
+        elif need_masks:
+            engine_name = f"{self.gd_model_id.split('/')[-1]} + {self.sam_model_id} ({self.device.upper()})"
+        else:
+            engine_name = f"{self.gd_model_id.split('/')[-1]} ({self.device.upper()})"
         return {"ok": True, "engine": engine_name, "results": out_results}
 
 
@@ -555,8 +827,10 @@ def run_daemon() -> None:
             if action == "ping":
                 resp = {"ok": True, "device": engine.device}
             elif action == "prepare":
-                engine.ensure_gdino()
-                if cmd.get("need_sam", True):
+                need_sam = bool(cmd.get("need_sam", True))
+                if not (need_sam and is_sam3_id(engine.sam_model_id)):
+                    engine.ensure_gdino()
+                if need_sam:
                     engine.ensure_sam()
                 resp = {
                     "ok": True,
@@ -592,13 +866,18 @@ def main() -> None:
         run_daemon()
     elif args.prepare:
         eng = GpuVisionEngine()
-        print(f"[VisionGPU] Downloading/verifying Grounding DINO: {eng.gd_model_id}", file=sys.stderr, flush=True)
-        eng.ensure_gdino()
-        print(f"[VisionGPU] Grounding DINO ready on {eng.device}", file=sys.stderr, flush=True)
-        if not args.no_sam:
-            print(f"[VisionGPU] Downloading/verifying SAM: {eng.sam_model_id}", file=sys.stderr, flush=True)
+        if not args.no_sam and is_sam3_id(eng.sam_model_id):
+            print(f"[VisionGPU] Downloading/verifying SAM 3: {eng.sam_model_id}", file=sys.stderr, flush=True)
             eng.ensure_sam()
-            print(f"[VisionGPU] SAM ready ({eng.sam_model_id})", file=sys.stderr, flush=True)
+            print(f"[VisionGPU] SAM 3 ready ({eng.sam_model_id}) on {eng.device}", file=sys.stderr, flush=True)
+        else:
+            print(f"[VisionGPU] Downloading/verifying Grounding DINO: {eng.gd_model_id}", file=sys.stderr, flush=True)
+            eng.ensure_gdino()
+            print(f"[VisionGPU] Grounding DINO ready on {eng.device}", file=sys.stderr, flush=True)
+            if not args.no_sam:
+                print(f"[VisionGPU] Downloading/verifying SAM: {eng.sam_model_id}", file=sys.stderr, flush=True)
+                eng.ensure_sam()
+                print(f"[VisionGPU] SAM ready ({eng.sam_model_id})", file=sys.stderr, flush=True)
         print(json.dumps({"ok": True, "cached": True, "device": eng.device}))
 
 

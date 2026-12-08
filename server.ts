@@ -41,6 +41,7 @@ import {
   getStorageObject,
   deleteStorageObject,
   getStorageConfigSummary,
+  isStorageNotFoundError,
 } from './src/server/storage.ts';
 import {
   runAutodistillOnImage,
@@ -339,6 +340,8 @@ async function startServer() {
         visionApiUrl: req.body?.visionApiUrl,
         visionApiToken: req.body?.visionApiToken,
         clearVisionApiToken: Boolean(req.body?.clearVisionApiToken),
+        hfToken: req.body?.hfToken,
+        clearHfToken: Boolean(req.body?.clearHfToken),
       });
       resetGpuVisionRuntime();
       const hardware = await detectHardwareCapabilities(true);
@@ -1167,8 +1170,12 @@ async function startServer() {
       res.setHeader('Cache-Control', 'private, max-age=3600');
       res.send(buf);
     } catch (err) {
+      if (isStorageNotFoundError(err)) {
+        res.status(404).json({ error: 'Image file could not be loaded from storage' });
+        return;
+      }
       console.error('Serve image error:', err);
-      res.status(404).json({ error: 'Image file could not be loaded from storage' });
+      res.status(500).json({ error: 'Failed to load image file from storage' });
     }
   });
 
@@ -1251,8 +1258,12 @@ async function startServer() {
       res.setHeader('Cache-Control', 'private, max-age=86400');
       res.send(thumbBuf);
     } catch (err) {
+      if (isStorageNotFoundError(err)) {
+        res.status(404).json({ error: 'Image thumbnail could not be loaded from storage' });
+        return;
+      }
       console.error('Serve image thumbnail error:', err);
-      res.status(404).json({ error: 'Image thumbnail could not be loaded from storage' });
+      res.status(500).json({ error: 'Failed to load image thumbnail from storage' });
     }
   });
 
@@ -1351,12 +1362,22 @@ async function startServer() {
           buffer: Buffer;
         }> = [];
         for (const img of targetImages) {
-          const buf = await getStorageObject(
-            img.storageKey,
-            img.storageBucket,
-            img.storageBackend
-          );
-          loadedImages.push({ row: img, buffer: buf });
+          try {
+            const buf = await getStorageObject(
+              img.storageKey,
+              img.storageBucket,
+              img.storageBackend
+            );
+            loadedImages.push({ row: img, buffer: buf });
+          } catch (loadErr) {
+            if (isStorageNotFoundError(loadErr)) {
+              res.status(404).json({
+                error: `Source image "${img.filename}" is missing from storage (${img.storageBackend}). Please re-upload it or delete missing images first.`,
+              });
+              return;
+            }
+            throw loadErr;
+          }
         }
 
         const thresholdRaw = Number(req.body?.threshold);
@@ -1471,7 +1492,18 @@ async function startServer() {
           ? Math.max(0.12, Math.min(0.85, thresholdRaw))
           : 0.28;
 
-        const buf = await getStorageObject(img.storageKey, img.storageBucket, img.storageBackend);
+        let buf: Buffer;
+        try {
+          buf = await getStorageObject(img.storageKey, img.storageBucket, img.storageBackend);
+        } catch (loadErr) {
+          if (isStorageNotFoundError(loadErr)) {
+            res.status(404).json({
+              error: `Source image "${img.filename}" is missing from storage (${img.storageBackend}). Please re-upload it first.`,
+            });
+            return;
+          }
+          throw loadErr;
+        }
         const detections = await runAutodistillOnImage({
           imageBuffer: buf,
           mimeType: img.mimeType,

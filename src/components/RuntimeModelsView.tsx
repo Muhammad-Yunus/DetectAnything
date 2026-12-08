@@ -49,6 +49,9 @@ const GDINO_PRESETS = [
 
 const SAM_PRESETS = [
   'auto',
+  'facebook/sam3',
+  'sam3.pt',
+  'sam3.1_multiplex.pt',
   'sam2.1_l.pt',
   'sam2.1_b.pt',
   'sam2.1_s.pt',
@@ -69,6 +72,8 @@ export function RuntimeModelsView() {
   const [visionDevice, setVisionDevice] = useState<'auto' | 'cuda' | 'mps' | 'cpu'>('auto');
   const [gdinoModel, setGdinoModel] = useState('IDEA-Research/grounding-dino-base');
   const [samModel, setSamModel] = useState('auto');
+  const [hfToken, setHfToken] = useState('');
+  const [hasHfToken, setHasHfToken] = useState(false);
   const [visionApiUrl, setVisionApiUrl] = useState('');
   const [visionApiToken, setVisionApiToken] = useState('');
   const [hasToken, setHasToken] = useState(false);
@@ -108,6 +113,7 @@ export function RuntimeModelsView() {
       setSamModel(res.config.samModel);
       setVisionApiUrl(res.config.visionApiUrl);
       setHasToken(res.config.hasVisionApiToken);
+      setHasHfToken(Boolean(res.config.hasHfToken));
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -157,12 +163,15 @@ export function RuntimeModelsView() {
           samModel,
           visionApiUrl,
           visionApiToken: visionApiToken || undefined,
+          hfToken: hfToken || undefined,
         }),
       });
       setStatus(res.status);
       setHardware(res.hardware);
       setHasToken(res.config.hasVisionApiToken);
+      setHasHfToken(Boolean(res.config.hasHfToken));
       setVisionApiToken('');
+      setHfToken('');
       setConfigMsg('Runtime configuration saved and hardware re-probed.');
     } catch (err) {
       setConfigErr(
@@ -191,6 +200,29 @@ export function RuntimeModelsView() {
       setConfigMsg('Cleared external Vision API token.');
     } catch (err) {
       setConfigErr(err instanceof Error ? err.message : 'Failed to clear token');
+    } finally {
+      setSavingConfig(false);
+    }
+  }
+
+  async function handleClearHfToken() {
+    setSavingConfig(true);
+    setConfigErr(null);
+    try {
+      const res = await apiFetch<{
+        config: RuntimeConfigSnapshot;
+        status: VisionEngineStatus;
+        hardware: HardwareCapabilitiesSnapshot;
+      }>('/api/vision/runtime', {
+        method: 'PUT',
+        body: JSON.stringify({ clearHfToken: true }),
+      });
+      setHasHfToken(Boolean(res.config.hasHfToken));
+      setStatus(res.status);
+      setHardware(res.hardware);
+      setConfigMsg('Cleared Hugging Face token.');
+    } catch (err) {
+      setConfigErr(err instanceof Error ? err.message : 'Failed to clear HF token');
     } finally {
       setSavingConfig(false);
     }
@@ -281,7 +313,7 @@ export function RuntimeModelsView() {
               Vision Runtime & Model Manager
             </h1>
             <p className="text-sm text-slate-500 mt-1">
-              Prepare & download Grounding DINO, SAM 2.1, or ONNX models, configure GPU/Python runtime, and verify inference health.
+              Prepare & download SAM 3, Grounding DINO, SAM 2.1, or ONNX models, configure GPU/Python runtime, and verify inference health.
             </p>
           </div>
 
@@ -428,7 +460,11 @@ export function RuntimeModelsView() {
               ) : (
                 <Download className="w-4 h-4" />
               )}
-              <span>Download GPU GDINO + SAM</span>
+              <span>
+                {samModel.toLowerCase().includes('sam3')
+                  ? 'Download GPU SAM 3'
+                  : 'Download GPU GDINO + SAM'}
+              </span>
             </button>
 
             <button
@@ -573,16 +609,51 @@ export function RuntimeModelsView() {
                 onChange={(e) => setSamModel(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono bg-white focus:border-[#6927FF] focus:outline-none"
               >
-                <option value="auto">auto (sam2.1_l.pt if VRAM ≥ 11GB, else sam2.1_b.pt)</option>
-                <option value="sam2.1_l.pt">sam2.1_l.pt (SAM 2.1 Large · highest accuracy)</option>
-                <option value="sam2.1_b.pt">sam2.1_b.pt (SAM 2.1 Base+ · balanced VRAM)</option>
+                <option value="auto">auto (sam2.1_l.pt on VRAM ≥ 4GB / MPS; ~2–4 GB VRAM)</option>
+                <option value="facebook/sam3">facebook/sam3 (SAM 3 · Open-Vocab Concept + Mask · ~4 GB FP16)</option>
+                <option value="sam3.pt">sam3.pt (SAM 3 Ultralytics · Concept + Box Masks · ~4 GB FP16)</option>
+                <option value="sam3.1_multiplex.pt">sam3.1_multiplex.pt (SAM 3.1 Ultralytics · Multiplex)</option>
+                <option value="sam2.1_l.pt">sam2.1_l.pt (SAM 2.1 Large · ~2–4 GB VRAM, no token)</option>
+                <option value="sam2.1_b.pt">sam2.1_b.pt (SAM 2.1 Base+ · ~1.5–2.5 GB VRAM)</option>
                 <option value="sam2.1_s.pt">sam2.1_s.pt (SAM 2.1 Small · fast)</option>
                 <option value="sam2.1_t.pt">sam2.1_t.pt (SAM 2.1 Tiny · lightweight)</option>
                 <option value="sam_l.pt">sam_l.pt (SAM 1 ViT-Large)</option>
                 <option value="sam_b.pt">sam_b.pt (SAM 1 ViT-Base)</option>
               </select>
               <p className="text-[11px] text-slate-500 mt-1">
-                Hanya dijalankan untuk project bertipe Instance Segmentation (di-skip pada Object Detection).
+                SAM 3 (FP16 ~4 GB VRAM, muat di Colab T4 15GB & GPU ≥ 6GB) menjalankan Promptable Concept Segmentation langsung dari prompt kelas. SAM 2.1 Large (~2–4 GB VRAM) berjalan tanpa token HF.
+              </p>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs font-semibold text-slate-700">
+                  HF_TOKEN (Optional · Required for Gated SAM 3){' '}
+                  {hasHfToken && <span className="text-[#0EA5A4] font-mono">(Configured)</span>}
+                </label>
+                {hasHfToken && (
+                  <button
+                    type="button"
+                    onClick={handleClearHfToken}
+                    className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
+                  >
+                    Clear HF Token
+                  </button>
+                )}
+              </div>
+              <input
+                type="password"
+                value={hfToken}
+                onChange={(e) => setHfToken(e.target.value)}
+                placeholder={
+                  hasHfToken
+                    ? '•••••••• (leave blank to keep existing)'
+                    : 'hf_... (hanya perlu jika download facebook/sam3 atau sam3.pt)'
+                }
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-[#6927FF] focus:outline-none"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Meta membatasi repo <code>facebook/sam3</code> sebagai gated model. Setujui akses di Hugging Face lalu isi token di sini sebelum Prepare/Download SAM 3.
               </p>
             </div>
 

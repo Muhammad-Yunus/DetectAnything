@@ -252,10 +252,10 @@ export function ProjectOverview({
               onChange={(e) => setBaseModel(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-[#6927FF] focus:outline-none"
             >
-              <option value="Grounding DINO + SAM">Grounding DINO + SlimSAM (Built-in ONNX)</option>
-              <option value="Grounding DINO">Grounding DINO (Fast Boxes)</option>
-              <option value="SAM 3">SAM 3 / Detic (External Worker / Local SAM)</option>
-              <option value="SAM 2">SAM 2 (Local SlimSAM)</option>
+              <option value="Grounding DINO + SAM">Grounding DINO + SAM 2.1 / SlimSAM (GPU or ONNX)</option>
+              <option value="Grounding DINO">Grounding DINO (Fast Boxes Only)</option>
+              <option value="SAM 3">SAM 3 (Promptable Concept Segmentation · GPU / External)</option>
+              <option value="SAM 2">SAM 2.1 / SlimSAM (GPU or ONNX)</option>
             </select>
           </div>
           <div>

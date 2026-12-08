@@ -385,12 +385,15 @@ export async function startVisionPrepareJob(options?: {
     );
   }
 
+  const isSam3 = hw.recommendedSamModel.toLowerCase().includes('sam3');
   setupState.preparingModels = true;
   setupState.activeTask = useGpuPrepare ? 'prepare-gpu' : 'prepare-onnx';
   setupState.lastStatus = 'running';
   setupState.lastError = null;
   setupState.lastMessage = useGpuPrepare
-    ? `Downloading ${hw.recommendedDetectionModel}${needSam ? ` + ${hw.recommendedSamModel}` : ''}...`
+    ? needSam && isSam3
+      ? `Downloading SAM 3 (${hw.recommendedSamModel})...`
+      : `Downloading ${hw.recommendedDetectionModel}${needSam ? ` + ${hw.recommendedSamModel}` : ''}...`
     : 'Downloading ONNX Grounding DINO + SlimSAM weights...';
   setupState.logs = [`[DetectAnything] ${setupState.lastMessage}`];
   setupState.updatedAt = Date.now();
@@ -480,16 +483,23 @@ export async function getVisionEngineStatus() {
     ? hw.recommendedSamModel
     : SLIM_SAM_MODEL_ID;
 
+  const isSam3Gpu =
+    hw.gpuVisionReady && samModelName.toLowerCase().includes('sam3');
+
   const engine = externalConfigured
     ? 'External SAM / Grounding DINO / Detic API'
     : hw.gpuVisionReady
-    ? `${hw.gpuName || hw.device.toUpperCase()} · ${gdModelName.split('/').pop()} + ${samModelName}`
+    ? isSam3Gpu
+      ? `${hw.gpuName || hw.device.toUpperCase()} · SAM 3 (${samModelName})`
+      : `${hw.gpuName || hw.device.toUpperCase()} · ${gdModelName.split('/').pop()} + ${samModelName}`
     : 'CPU ONNX · Grounding DINO Tiny + SlimSAM';
 
   const modelsCached = externalConfigured
     ? true
     : hw.gpuVisionReady
-    ? hw.gpuModelsCached.gdino
+    ? isSam3Gpu
+      ? hw.gpuModelsCached.sam
+      : hw.gpuModelsCached.gdino
     : onnxCached;
 
   return {
@@ -797,6 +807,7 @@ export async function runAutodistillBatch(params: {
               prompt: c.prompt || c.name,
             })),
             need_masks: needsSamMasks,
+            base_model: baseModel,
             threshold,
           });
 

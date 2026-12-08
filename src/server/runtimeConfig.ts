@@ -8,6 +8,7 @@ export interface RuntimeConfigValues {
   samModel: string;
   visionApiUrl: string;
   visionApiToken: string;
+  hfToken: string;
 }
 
 export interface RuntimeConfigPublic {
@@ -17,6 +18,7 @@ export interface RuntimeConfigPublic {
   samModel: string;
   visionApiUrl: string;
   hasVisionApiToken: boolean;
+  hasHfToken: boolean;
 }
 
 const RUNTIME_CONFIG_PATH = path.resolve(process.cwd(), '.runtime-config.json');
@@ -85,6 +87,15 @@ function applyConfigToEnv(cfg: Partial<RuntimeConfigValues>): void {
     if (cfg.visionApiToken) process.env.VISION_API_TOKEN = cfg.visionApiToken;
     else delete process.env.VISION_API_TOKEN;
   }
+  if (typeof cfg.hfToken === 'string') {
+    if (cfg.hfToken) {
+      process.env.HF_TOKEN = cfg.hfToken;
+      process.env.HUGGINGFACE_HUB_TOKEN = cfg.hfToken;
+    } else {
+      delete process.env.HF_TOKEN;
+      delete process.env.HUGGINGFACE_HUB_TOKEN;
+    }
+  }
 }
 
 export async function loadRuntimeConfigOnBoot(): Promise<void> {
@@ -112,6 +123,9 @@ export function getPublicRuntimeConfig(): RuntimeConfigPublic {
     samModel: (process.env.SAM_MODEL || 'auto').trim() || 'auto',
     visionApiUrl: (process.env.VISION_API_URL || '').trim(),
     hasVisionApiToken: Boolean((process.env.VISION_API_TOKEN || '').trim()),
+    hasHfToken: Boolean(
+      (process.env.HF_TOKEN || process.env.HUGGINGFACE_HUB_TOKEN || '').trim()
+    ),
   };
 }
 
@@ -123,13 +137,23 @@ export async function updateRuntimeConfig(input: {
   visionApiUrl?: string;
   visionApiToken?: string;
   clearVisionApiToken?: boolean;
+  hfToken?: string;
+  clearHfToken?: boolean;
 }): Promise<RuntimeConfigPublic> {
   let existingToken = (process.env.VISION_API_TOKEN || '').trim();
+  let existingHfToken = (
+    process.env.HF_TOKEN ||
+    process.env.HUGGINGFACE_HUB_TOKEN ||
+    ''
+  ).trim();
   try {
     const raw = await fs.readFile(RUNTIME_CONFIG_PATH, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<RuntimeConfigValues>;
     if (typeof parsed.visionApiToken === 'string' && parsed.visionApiToken) {
       existingToken = parsed.visionApiToken;
+    }
+    if (typeof parsed.hfToken === 'string' && parsed.hfToken) {
+      existingHfToken = parsed.hfToken;
     }
   } catch {
     // ignore
@@ -174,6 +198,13 @@ export async function updateRuntimeConfig(input: {
     visionApiToken = input.visionApiToken.trim().slice(0, 500);
   }
 
+  let hfToken = existingHfToken;
+  if (input.clearHfToken) {
+    hfToken = '';
+  } else if (typeof input.hfToken === 'string' && input.hfToken.trim()) {
+    hfToken = input.hfToken.trim().slice(0, 500);
+  }
+
   const nextValues: RuntimeConfigValues = {
     pythonBin,
     visionDevice,
@@ -181,6 +212,7 @@ export async function updateRuntimeConfig(input: {
     samModel,
     visionApiUrl,
     visionApiToken,
+    hfToken,
   };
 
   await fs.writeFile(
