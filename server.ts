@@ -61,6 +61,11 @@ import {
 } from './src/server/runtimeConfig.ts';
 import { checkHuggingFaceGatedAccess } from './src/server/hfAccess.ts';
 import {
+  startRtspStreamSession,
+  getRtspLatestFrame,
+  stopRtspStreamSession,
+} from './src/server/rtspStream.ts';
+import {
   buildSmartPipelinePlan,
   resolvePipelinePlan,
   runSmartTrainingPipeline,
@@ -2096,6 +2101,73 @@ async function startServer() {
     }
   );
 
+  async function runSandboxInferenceForProject(params: {
+    proj: typeof projects.$inferSelect;
+    imageBuffer: Buffer;
+    mimeType: string;
+    conf: number;
+    device: 'auto' | 'cpu' | 'gpu';
+  }) {
+    const startMs = Date.now();
+
+    let trainedResult: Awaited<ReturnType<typeof runTrainedYoloInference>> = null;
+    try {
+      trainedResult = await runTrainedYoloInference({
+        projectId: params.proj.id,
+        imageBuffer: params.imageBuffer,
+        conf: params.conf,
+        device: params.device,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (params.device === 'gpu' && /GPU inference requested/i.test(msg)) {
+        throw err;
+      }
+      console.warn('[TestInference] Trained .pt fallback warning:', msg);
+    }
+
+    if (trainedResult) {
+      return {
+        detections: trainedResult.detections,
+        inferenceMs: Date.now() - startMs,
+        targetModel: trainedResult.targetModel,
+        device: trainedResult.device,
+        modelSource: `Trained ${trainedResult.targetModel} weights (.pt · ${trainedResult.device.toUpperCase()})`,
+      };
+    }
+
+    const batchRes = await runAutodistillBatch({
+      images: [
+        {
+          imageId: crypto.randomUUID(),
+          imageBuffer: params.imageBuffer,
+          mimeType: params.mimeType,
+        },
+      ],
+      classes: params.proj.classes,
+      taskType: params.proj.taskType,
+      baseModel: params.proj.baseModel,
+      threshold: params.conf,
+      device: params.device,
+    });
+    const first = batchRes[0];
+    const engineLabel = first?.engine || `${params.proj.baseModel} zero-shot preview`;
+    const resolvedDev =
+      engineLabel.includes('(CUDA)')
+        ? 'cuda'
+        : engineLabel.includes('(MPS)')
+        ? 'mps'
+        : 'cpu';
+
+    return {
+      detections: first?.detections || [],
+      inferenceMs: Date.now() - startMs,
+      targetModel: params.proj.targetModel,
+      device: resolvedDev,
+      modelSource: `${engineLabel} zero-shot`,
+    };
+  }
+
   app.post(
     '/api/projects/:projectId/test-inference',
     requireAuth,
@@ -2117,51 +2189,154 @@ async function startServer() {
           return;
         }
 
+        const rawConf = Number(req.body?.conf);
+        const conf = Number.isFinite(rawConf)
+          ? Math.max(0.1, Math.min(0.9, rawConf))
+          : 0.25;
+        const device: 'auto' | 'cpu' | 'gpu' =
+          req.body?.device === 'cpu' || req.body?.device === 'gpu'
+            ? req.body.device
+            : 'auto';
+
         const cleanBase64 = base64Image.includes(',')
           ? base64Image.split(',')[1]
           : base64Image;
         const buf = Buffer.from(cleanBase64, 'base64');
 
-        const startMs = Date.now();
-        const trainedResult = await runTrainedYoloInference({
-          projectId: proj.id,
-          imageBuffer: buf,
-          conf: 0.25,
-        }).catch((err) => {
-          console.warn('[TestInference] Trained .pt fallback warning:', err);
-          return null;
-        });
-
-        if (trainedResult) {
-          res.json({
-            detections: trainedResult.detections,
-            inferenceMs: Date.now() - startMs,
-            targetModel: trainedResult.targetModel,
-            modelSource: `Trained ${trainedResult.targetModel} weights (.pt · ${trainedResult.device.toUpperCase()})`,
-          });
-          return;
-        }
-
-        const detections = await runAutodistillOnImage({
+        const result = await runSandboxInferenceForProject({
+          proj,
           imageBuffer: buf,
           mimeType,
-          classes: proj.classes,
-          taskType: proj.taskType,
-          baseModel: proj.baseModel,
+          conf,
+          device,
         });
-
-        res.json({
-          detections,
-          inferenceMs: Date.now() - startMs,
-          targetModel: proj.targetModel,
-          modelSource: `${proj.baseModel} zero-shot preview`,
-        });
+        res.json(result);
       } catch (err) {
         console.error('Test inference error:', err);
         res.status(500).json({
           error: err instanceof Error ? err.message : 'Inference test failed',
         });
       }
+    }
+  );
+
+  app.post(
+    '/api/projects/:projectId/rtsp/start',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const streamUrl = String(req.body?.rtspUrl || '');
+        const transport = req.body?.transport === 'udp' ? 'udp' : 'tcp';
+        const fps = Number(req.body?.fps || 6);
+
+        const session = await startRtspStreamSession({
+          userId: req.user!.id,
+          projectId: proj.id,
+          streamUrl,
+          transport,
+          fps,
+        });
+        res.json(session);
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to connect to RTSP stream',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/projects/:projectId/rtsp/infer-frame',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const sessionId = String(req.body?.sessionId || '').trim();
+        if (!sessionId) {
+          res.status(400).json({ error: 'RTSP sessionId is required.' });
+          return;
+        }
+
+        const rawConf = Number(req.body?.conf);
+        const conf = Number.isFinite(rawConf)
+          ? Math.max(0.1, Math.min(0.9, rawConf))
+          : 0.25;
+        const device: 'auto' | 'cpu' | 'gpu' =
+          req.body?.device === 'cpu' || req.body?.device === 'gpu'
+            ? req.body.device
+            : 'auto';
+
+        const frame = getRtspLatestFrame({
+          sessionId,
+          userId: req.user!.id,
+          projectId: proj.id,
+        });
+
+        const inferRes = await runSandboxInferenceForProject({
+          proj,
+          imageBuffer: frame.frameBuffer,
+          mimeType: 'image/jpeg',
+          conf,
+          device,
+        });
+
+        res.json({
+          ...inferRes,
+          frameSeq: frame.frameSeq,
+          maskedUrl: frame.maskedUrl,
+          frameBase64: `data:image/jpeg;base64,${frame.frameBuffer.toString('base64')}`,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'RTSP frame inference failed',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/projects/:projectId/rtsp/stop',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const proj = await verifyProjectOwnership(
+        String(req.params.projectId),
+        req.user!.id
+      );
+      if (!proj) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const sessionId =
+        typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
+      const stopped = stopRtspStreamSession({
+        sessionId,
+        userId: req.user!.id,
+        projectId: proj.id,
+      });
+      res.json({ ok: true, stopped });
     }
   );
 

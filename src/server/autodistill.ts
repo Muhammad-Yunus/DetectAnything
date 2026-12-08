@@ -727,8 +727,11 @@ export async function runAutodistillBatch(params: {
   taskType: string;
   baseModel: string;
   threshold?: number;
+  device?: 'auto' | 'cpu' | 'gpu';
 }): Promise<BatchAutodistillResult[]> {
   const { images, classes, taskType, baseModel } = params;
+  const devicePref: 'auto' | 'cpu' | 'gpu' =
+    params.device === 'cpu' || params.device === 'gpu' ? params.device : 'auto';
   const threshold = Math.max(0.12, Math.min(0.85, Number(params.threshold ?? 0.28)));
   if (classes.length === 0) {
     throw new Error('At least one target class and prompt is required for Autodistill.');
@@ -737,8 +740,8 @@ export async function runAutodistillBatch(params: {
     return [];
   }
 
-  // 1. External vision worker override if configured
-  if (isExternalVisionConfigured()) {
+  // 1. External vision worker override if configured (unless forced CPU)
+  if (devicePref !== 'cpu' && isExternalVisionConfigured()) {
     const out: BatchAutodistillResult[] = [];
     for (const img of images) {
       const detections = await runViaExternalVisionApi({
@@ -770,7 +773,20 @@ export async function runAutodistillBatch(params: {
 
     try {
       const hw = await detectHardwareCapabilities();
-      const useGpuDaemon = hw.gpuVisionReady && Boolean(hw.pythonBin);
+      if (devicePref === 'gpu') {
+        if (!hw.cudaAvailable && !hw.mpsAvailable) {
+          throw new Error(
+            'GPU inference requested, but CUDA/MPS GPU is not available on this host. Switch inference device to Auto or CPU.'
+          );
+        }
+        if (!hw.gpuVisionReady || !hw.pythonBin) {
+          throw new Error(
+            'GPU inference requested, but Python GPU vision runtime (PyTorch/Transformers/Ultralytics) is not ready.'
+          );
+        }
+      }
+      const useGpuDaemon =
+        devicePref !== 'cpu' && hw.gpuVisionReady && Boolean(hw.pythonBin);
       const maxDim = useGpuDaemon ? 1536 : 1024;
 
       const workerImages: Array<{ imageId: string; filePath: string }> = [];
@@ -901,6 +917,7 @@ export async function runAutodistillOnImage(params: {
   taskType: string;
   baseModel: string;
   threshold?: number;
+  device?: 'auto' | 'cpu' | 'gpu';
 }): Promise<AutodistillDetection[]> {
   const results = await runAutodistillBatch({
     images: [
@@ -914,6 +931,7 @@ export async function runAutodistillOnImage(params: {
     taskType: params.taskType,
     baseModel: params.baseModel,
     threshold: params.threshold,
+    device: params.device,
   });
   return results[0]?.detections || [];
 }

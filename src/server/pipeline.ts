@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import readline from 'node:readline';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import sharp from 'sharp';
 import { ZipArchive, type Archiver } from 'archiver';
 import { eq, asc, desc } from 'drizzle-orm';
@@ -2153,10 +2153,199 @@ export async function runSmartTrainingPipeline(params: {
   }
 }
 
+interface PendingYoloInferReq {
+  resolve: (data: {
+    detections: Array<{
+      className: string;
+      classId: number;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      points: PolygonPoint[];
+      confidence: number;
+    }>;
+    device: string;
+  }) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+class YoloInferDaemon {
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private pythonBin: string | null = null;
+  private starting: Promise<void> | null = null;
+  private rl: readline.Interface | null = null;
+  private pending = new Map<string, PendingYoloInferReq>();
+  private queue: Promise<unknown> = Promise.resolve();
+
+  private cleanup(reason: string) {
+    if (this.rl) {
+      this.rl.close();
+      this.rl = null;
+    }
+    if (this.proc) {
+      try {
+        this.proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      this.proc = null;
+    }
+    for (const [id, req] of this.pending.entries()) {
+      clearTimeout(req.timer);
+      req.reject(new Error(reason));
+      this.pending.delete(id);
+    }
+  }
+
+  private async ensureStarted(pythonBin: string): Promise<void> {
+    if (this.proc && !this.proc.killed && this.pythonBin === pythonBin) {
+      return;
+    }
+    if (this.starting) return this.starting;
+
+    this.starting = new Promise<void>((resolve, reject) => {
+      this.cleanup('Restarting YOLO infer daemon');
+      this.pythonBin = pythonBin;
+
+      const child = spawn(pythonBin, [INFER_WORKER_PATH, '--daemon'], {
+        cwd: process.cwd(),
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          PYTHONUNBUFFERED: '1',
+        },
+        windowsHide: true,
+      });
+
+      this.proc = child;
+      let ready = false;
+      let stderrTail = '';
+
+      const readyTimer = setTimeout(() => {
+        if (!ready) {
+          this.cleanup('YOLO infer daemon startup timed out');
+          reject(new Error(`YOLO infer daemon timed out: ${stderrTail.slice(-300)}`));
+        }
+      }, 30_000);
+
+      child.stderr.on('data', (c: Buffer) => {
+        stderrTail = (stderrTail + c.toString('utf-8')).slice(-2000);
+      });
+
+      const rl = readline.createInterface({ input: child.stdout });
+      this.rl = rl;
+
+      rl.on('line', (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        try {
+          const msg = JSON.parse(trimmed) as {
+            ready?: boolean;
+            reqId?: string;
+            ok?: boolean;
+            error?: string;
+            device?: string;
+            detections?: PendingYoloInferReq['resolve'] extends (v: infer T) => void
+              ? T extends { detections: infer D }
+                ? D
+                : never
+              : never;
+          };
+          if (!ready && msg.ready) {
+            ready = true;
+            clearTimeout(readyTimer);
+            resolve();
+            return;
+          }
+          const reqId = typeof msg.reqId === 'string' ? msg.reqId : '';
+          const entry = this.pending.get(reqId);
+          if (entry) {
+            clearTimeout(entry.timer);
+            this.pending.delete(reqId);
+            if (msg.ok === false) {
+              entry.reject(new Error(msg.error || 'YOLO infer failed'));
+            } else {
+              entry.resolve({
+                detections: msg.detections || [],
+                device: msg.device || 'cpu',
+              });
+            }
+          }
+        } catch {
+          // ignore non-JSON stderr/stdout noise
+        }
+      });
+
+      child.on('error', (err) => {
+        clearTimeout(readyTimer);
+        this.cleanup(err.message);
+        if (!ready) reject(err);
+      });
+
+      child.on('close', (code) => {
+        clearTimeout(readyTimer);
+        const msg = `YOLO infer daemon exited (${code}): ${stderrTail.slice(-240)}`;
+        this.cleanup(msg);
+        if (!ready) reject(new Error(msg));
+      });
+    }).finally(() => {
+      this.starting = null;
+    });
+
+    return this.starting;
+  }
+
+  infer(
+    pythonBin: string,
+    payload: { weights: string; image: string; conf: number; device: 'auto' | 'cpu' | 'gpu' }
+  ) {
+    const run = async () => {
+      await this.ensureStarted(pythonBin);
+      if (!this.proc || !this.proc.stdin.writable) {
+        throw new Error('YOLO infer daemon stdin is not writable');
+      }
+
+      const reqId = crypto.randomUUID();
+      return new Promise<{
+        detections: Array<{
+          className: string;
+          classId: number;
+          x: number;
+          y: number;
+          w: number;
+          h: number;
+          points: PolygonPoint[];
+          confidence: number;
+        }>;
+        device: string;
+      }>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pending.delete(reqId);
+          this.cleanup('YOLO inference timed out');
+          reject(new Error('YOLO inference timed out'));
+        }, 45_000);
+
+        this.pending.set(reqId, { resolve, reject, timer });
+        this.proc!.stdin.write(JSON.stringify({ cmd: 'infer', reqId, ...payload }) + '\n');
+      });
+    };
+
+    const next = this.queue.then(run, run);
+    this.queue = next.catch(() => {});
+    return next;
+  }
+}
+
+const yoloInferDaemon = new YoloInferDaemon();
+
 export async function runTrainedYoloInference(params: {
   projectId: string;
   imageBuffer: Buffer;
   conf?: number;
+  device?: 'auto' | 'cpu' | 'gpu';
 }): Promise<{
   detections: Array<{
     className: string;
@@ -2174,6 +2363,14 @@ export async function runTrainedYoloInference(params: {
   const hw = await detectHardwareCapabilities();
   if (!hw.pythonAvailable || !hw.ultralyticsAvailable || !hw.pythonBin) {
     return null;
+  }
+
+  const devicePref: 'auto' | 'cpu' | 'gpu' =
+    params.device === 'cpu' || params.device === 'gpu' ? params.device : 'auto';
+  if (devicePref === 'gpu' && !hw.cudaAvailable && !hw.mpsAvailable) {
+    throw new Error(
+      'GPU inference requested, but CUDA/MPS is not available on this host. Switch inference device to Auto or CPU.'
+    );
   }
 
   const runs = await db
@@ -2215,74 +2412,15 @@ export async function runTrainedYoloInference(params: {
   try {
     const jpegBuf = await sharp(params.imageBuffer)
       .rotate()
-      .jpeg({ quality: 94 })
+      .jpeg({ quality: 90 })
       .toBuffer();
     await fs.writeFile(tmpImgPath, jpegBuf);
 
-    const out = await new Promise<{
-      detections: Array<{
-        className: string;
-        classId: number;
-        x: number;
-        y: number;
-        w: number;
-        h: number;
-        points: PolygonPoint[];
-        confidence: number;
-      }>;
-      device: string;
-    }>((resolve, reject) => {
-      const child = spawn(
-        hw.pythonBin!,
-        [
-          INFER_WORKER_PATH,
-          '--weights',
-          localPtPath,
-          '--image',
-          tmpImgPath,
-          '--conf',
-          String(params.conf ?? 0.25),
-        ],
-        {
-          cwd: process.cwd(),
-          shell: false,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        }
-      );
-
-      let stdout = '';
-      let stderr = '';
-      child.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf-8')));
-      child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf-8')));
-
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL');
-        reject(new Error('YOLO inference timed out'));
-      }, 60_000);
-
-      child.on('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        if (code !== 0) {
-          reject(new Error(stderr.slice(-300) || `YOLO infer exited ${code}`));
-          return;
-        }
-        try {
-          const line = stdout.trim().split('\n').pop() || '{}';
-          const parsed = JSON.parse(line);
-          resolve({
-            detections: parsed.detections || [],
-            device: parsed.device || hw.device,
-          });
-        } catch (err) {
-          reject(err);
-        }
-      });
+    const out = await yoloInferDaemon.infer(hw.pythonBin, {
+      weights: localPtPath,
+      image: tmpImgPath,
+      conf: params.conf ?? 0.25,
+      device: devicePref,
     });
 
     return {
