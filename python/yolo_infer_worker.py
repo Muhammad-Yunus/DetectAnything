@@ -1,12 +1,21 @@
 import argparse
+import base64
 import contextlib
+import io
 import json
 import os
 import sys
 import traceback
 from typing import Any, Dict, List, Tuple
 
+import numpy as np
 import torch
+from PIL import Image
+
+try:
+    import cv2  # type: ignore
+except Exception:
+    cv2 = None
 
 
 def clamp01(val: float) -> float:
@@ -48,17 +57,32 @@ def resolve_device(requested: str = "auto") -> Tuple[Any, str]:
     return "cpu", "cpu"
 
 
+def decode_image_b64(b64_data: str) -> Any:
+    raw = base64.b64decode(b64_data)
+    if cv2 is not None:
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is not None:
+            return img
+    with Image.open(io.BytesIO(raw)) as pil:
+        return pil.convert("RGB")
+
+
 def run_predict(
     model: Any,
-    image_path: str,
+    source: Any,
     conf: float,
     device: Any,
+    device_label: str,
+    imgsz: int = 640,
 ) -> List[Dict[str, Any]]:
+    use_half = device_label == "cuda"
     with contextlib.redirect_stdout(sys.stderr):
         results = model.predict(
-            source=image_path,
+            source=source,
             conf=conf,
-            imgsz=640,
+            imgsz=imgsz,
+            half=use_half,
             device=device,
             verbose=False,
         )
@@ -88,32 +112,32 @@ def run_predict(
 
                 if xyn_list is not None and idx < len(xyn_list) and len(xyn_list[idx]) >= 3:
                     poly = xyn_list[idx]
-                    if len(poly) > 48:
-                        step = max(1, len(poly) // 48)
+                    if len(poly) > 32:
+                        step = max(1, len(poly) // 32)
                         poly = poly[::step]
                     points = [
                         {
-                            "x": round(clamp01(float(pt[0])), 5),
-                            "y": round(clamp01(float(pt[1])), 5),
+                            "x": round(clamp01(float(pt[0])), 4),
+                            "y": round(clamp01(float(pt[1])), 4),
                         }
                         for pt in poly
                     ]
                 else:
                     points = [
-                        {"x": round(nx, 5), "y": round(ny, 5)},
-                        {"x": round(clamp01(nx + nw), 5), "y": round(ny, 5)},
-                        {"x": round(clamp01(nx + nw), 5), "y": round(clamp01(ny + nh), 5)},
-                        {"x": round(nx, 5), "y": round(clamp01(ny + nh), 5)},
+                        {"x": round(nx, 4), "y": round(ny, 4)},
+                        {"x": round(clamp01(nx + nw), 4), "y": round(ny, 4)},
+                        {"x": round(clamp01(nx + nw), 4), "y": round(clamp01(ny + nh), 4)},
+                        {"x": round(nx, 4), "y": round(clamp01(ny + nh), 4)},
                     ]
 
                 detections.append(
                     {
                         "classId": cls_id,
                         "className": cls_name,
-                        "x": round(nx, 5),
-                        "y": round(ny, 5),
-                        "w": round(nw, 5),
-                        "h": round(nh, 5),
+                        "x": round(nx, 4),
+                        "y": round(ny, 4),
+                        "w": round(nw, 4),
+                        "h": round(nh, 4),
                         "points": points,
                         "confidence": score,
                     }
@@ -125,6 +149,7 @@ def run_daemon() -> None:
     from ultralytics import YOLO  # type: ignore
 
     model_cache: Dict[str, Any] = {}
+    warmed_keys: set[str] = set()
     print(json.dumps({"ready": True}), flush=True)
 
     for line in sys.stdin:
@@ -143,11 +168,16 @@ def run_daemon() -> None:
 
             weights = str(cmd.get("weights") or "")
             image_path = str(cmd.get("image") or "")
+            image_b64 = str(cmd.get("image_b64") or "")
             conf = float(cmd.get("conf") or 0.25)
             requested_device = str(cmd.get("device") or "auto")
+            raw_imgsz = int(cmd.get("imgsz") or 640)
+            imgsz = max(256, min(1280, raw_imgsz))
 
-            if not weights or not image_path:
-                raise ValueError("Missing weights or image path")
+            if not weights or (not image_path and not image_b64):
+                raise ValueError("Missing weights or image payload")
+
+            device_arg, device_label = resolve_device(requested_device)
 
             if weights not in model_cache:
                 if len(model_cache) >= 2:
@@ -156,8 +186,31 @@ def run_daemon() -> None:
                 with contextlib.redirect_stdout(sys.stderr):
                     model_cache[weights] = YOLO(weights)
 
-            device_arg, device_label = resolve_device(requested_device)
-            detections = run_predict(model_cache[weights], image_path, conf, device_arg)
+            warm_key = f"{weights}:{device_label}:{imgsz}"
+            if warm_key not in warmed_keys:
+                warmed_keys.add(warm_key)
+                try:
+                    dummy = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
+                    with contextlib.redirect_stdout(sys.stderr):
+                        model_cache[weights].predict(
+                            source=dummy,
+                            imgsz=imgsz,
+                            half=(device_label == "cuda"),
+                            device=device_arg,
+                            verbose=False,
+                        )
+                except Exception:
+                    pass
+
+            source = decode_image_b64(image_b64) if image_b64 else image_path
+            detections = run_predict(
+                model_cache[weights],
+                source,
+                conf,
+                device_arg,
+                device_label,
+                imgsz=imgsz,
+            )
             resp: Dict[str, Any] = {
                 "ok": True,
                 "device": device_label,
@@ -179,6 +232,7 @@ def main() -> None:
     parser.add_argument("--image")
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--imgsz", type=int, default=640)
     args = parser.parse_args()
 
     if args.daemon:
@@ -193,7 +247,9 @@ def main() -> None:
     device_arg, device_label = resolve_device(args.device)
     with contextlib.redirect_stdout(sys.stderr):
         model = YOLO(args.weights)
-    detections = run_predict(model, args.image, args.conf, device_arg)
+    detections = run_predict(
+        model, args.image, args.conf, device_arg, device_label, imgsz=args.imgsz
+    )
     print(json.dumps({"ok": True, "device": device_label, "detections": detections}))
 
 

@@ -2,9 +2,11 @@ import 'dotenv/config';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import http from 'node:http';
 import crypto from 'node:crypto';
 import express from 'express';
 import sharp from 'sharp';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import { eq, and, desc, asc, inArray } from 'drizzle-orm';
 import {
@@ -33,6 +35,7 @@ import {
   setSessionCookie,
   clearSessionCookie,
   resolveSessionUser,
+  resolveSessionFromCredentials,
   requireAuth,
   type AuthenticatedRequest,
 } from './src/server/auth.ts';
@@ -70,6 +73,7 @@ import {
   resolvePipelinePlan,
   runSmartTrainingPipeline,
   createDatasetZipStream,
+  exportProjectTrainedOnnx,
   buildDataYaml,
   runTrainedYoloInference,
 } from './src/server/pipeline.ts';
@@ -2068,11 +2072,13 @@ async function startServer() {
         const format = String(req.query?.format || proj.targetModel || 'YOLOv11');
         const versionId =
           typeof req.query?.versionId === 'string' ? req.query.versionId : undefined;
+        const scope = req.query?.scope === 'weights' ? 'weights' : 'full';
 
         const { archive, filename } = await createDatasetZipStream({
           projectId: proj.id,
           versionId,
           format,
+          scope,
         });
 
         res.setHeader('Content-Type', 'application/zip');
@@ -2081,6 +2087,44 @@ async function startServer() {
       } catch (err) {
         console.error('Export dataset error:', err);
         res.status(500).json({ error: 'Failed to export dataset ZIP bundle' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/projects/:projectId/export-onnx',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const rawImgsz = Number(req.query?.imgsz);
+        const imgsz = Number.isFinite(rawImgsz)
+          ? Math.max(256, Math.min(1280, Math.round(rawImgsz)))
+          : 640;
+
+        const { buffer, filename } = await exportProjectTrainedOnnx({
+          projectId: proj.id,
+          imgsz,
+        });
+
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.send(buffer);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Failed to convert model to ONNX';
+        const status = /not available yet|Install onnx|required/i.test(msg)
+          ? 400
+          : 500;
+        res.status(status).json({ error: msg });
       }
     }
   );
@@ -2107,6 +2151,8 @@ async function startServer() {
     mimeType: string;
     conf: number;
     device: 'auto' | 'cpu' | 'gpu';
+    imgsz?: number;
+    skipSharp?: boolean;
   }) {
     const startMs = Date.now();
 
@@ -2117,6 +2163,8 @@ async function startServer() {
         imageBuffer: params.imageBuffer,
         conf: params.conf,
         device: params.device,
+        imgsz: params.imgsz,
+        skipSharp: params.skipSharp,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2198,6 +2246,11 @@ async function startServer() {
             ? req.body.device
             : 'auto';
 
+        const rawImgsz = Number(req.body?.imgsz);
+        const imgsz = Number.isFinite(rawImgsz)
+          ? Math.max(256, Math.min(1280, Math.round(rawImgsz)))
+          : 640;
+
         const cleanBase64 = base64Image.includes(',')
           ? base64Image.split(',')[1]
           : base64Image;
@@ -2209,6 +2262,8 @@ async function startServer() {
           mimeType,
           conf,
           device,
+          imgsz,
+          skipSharp: mimeType === 'image/jpeg',
         });
         res.json(result);
       } catch (err) {
@@ -2292,12 +2347,19 @@ async function startServer() {
           projectId: proj.id,
         });
 
+        const rawImgsz = Number(req.body?.imgsz);
+        const imgsz = Number.isFinite(rawImgsz)
+          ? Math.max(256, Math.min(1280, Math.round(rawImgsz)))
+          : 640;
+
         const inferRes = await runSandboxInferenceForProject({
           proj,
           imageBuffer: frame.frameBuffer,
           mimeType: 'image/jpeg',
           conf,
           device,
+          imgsz,
+          skipSharp: true,
         });
 
         res.json({
@@ -2357,7 +2419,167 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
+
+  httpServer.on('upgrade', async (req, socket, head) => {
+    try {
+      const parsed = new URL(req.url || '/', 'http://localhost');
+      if (parsed.pathname !== '/ws/live-infer') {
+        return;
+      }
+
+      const projectId = String(parsed.searchParams.get('projectId') || '').trim();
+      const qToken = parsed.searchParams.get('token');
+      const user = await resolveSessionFromCredentials(req.headers.cookie, qToken);
+      if (!user) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const proj = projectId
+        ? await verifyProjectOwnership(projectId, user.id)
+        : null;
+      if (!proj) {
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+        let conf = 0.25;
+        let device: 'auto' | 'cpu' | 'gpu' = 'auto';
+        let imgsz = 480;
+        let closed = false;
+        let running = false;
+        let latestPending: { buf: Buffer; seq: number; clientTs: number } | null = null;
+
+        async function drain() {
+          if (running || closed) return;
+          running = true;
+          try {
+            while (latestPending && !closed) {
+              const item = latestPending;
+              latestPending = null;
+              try {
+                const res = await runSandboxInferenceForProject({
+                  proj: proj!,
+                  imageBuffer: item.buf,
+                  mimeType: 'image/jpeg',
+                  conf,
+                  device,
+                  imgsz,
+                  skipSharp: true,
+                });
+                if (!closed && ws.readyState === ws.OPEN) {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'detections',
+                      seq: item.seq,
+                      clientTs: item.clientTs,
+                      ...res,
+                    })
+                  );
+                }
+              } catch (err) {
+                if (!closed && ws.readyState === ws.OPEN) {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'error',
+                      seq: item.seq,
+                      error:
+                        err instanceof Error ? err.message : 'Live inference failed',
+                    })
+                  );
+                }
+              }
+            }
+          } finally {
+            running = false;
+            if (latestPending && !closed) {
+              void drain();
+            }
+          }
+        }
+
+        ws.on('message', (data, isBinary) => {
+          if (closed) return;
+          if (!isBinary) {
+            try {
+              const msg = JSON.parse(data.toString('utf-8')) as {
+                type?: string;
+                conf?: number;
+                device?: string;
+                imgsz?: number;
+              };
+              if (msg.type === 'config') {
+                const nextConf = Number(msg.conf);
+                if (Number.isFinite(nextConf)) {
+                  conf = Math.max(0.1, Math.min(0.9, nextConf));
+                }
+                if (msg.device === 'cpu' || msg.device === 'gpu' || msg.device === 'auto') {
+                  device = msg.device;
+                }
+                const nextImgsz = Number(msg.imgsz);
+                if (Number.isFinite(nextImgsz)) {
+                  imgsz = Math.max(256, Math.min(1280, Math.round(nextImgsz)));
+                }
+              }
+            } catch {
+              // ignore invalid text frame
+            }
+            return;
+          }
+
+          const rawBuf = Buffer.isBuffer(data)
+            ? data
+            : Array.isArray(data)
+            ? Buffer.concat(data)
+            : Buffer.from(data as ArrayBuffer);
+
+          let jpegBuf = rawBuf;
+          let seq = 0;
+          let clientTs = Date.now();
+          if (
+            rawBuf.length > 16 &&
+            rawBuf[0] === 0x44 &&
+            rawBuf[1] === 0x41 &&
+            rawBuf[2] === 0x46 &&
+            rawBuf[3] === 0x52
+          ) {
+            seq = rawBuf.readUInt32BE(4);
+            clientTs = rawBuf.readDoubleBE(8);
+            jpegBuf = rawBuf.subarray(16);
+          }
+
+          // Latest-frame-wins slot: drop stale queued frame to prevent tunnel lag
+          latestPending = { buf: jpegBuf, seq, clientTs };
+          void drain();
+        });
+
+        ws.on('close', () => {
+          closed = true;
+          latestPending = null;
+        });
+
+        ws.on('error', () => {
+          closed = true;
+          latestPending = null;
+        });
+
+        ws.send(JSON.stringify({ type: 'ready' }));
+      });
+    } catch {
+      try {
+        socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[DetectAnything] Server running on http://0.0.0.0:${PORT}`);
   });
 }

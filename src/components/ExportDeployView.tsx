@@ -12,8 +12,10 @@ import {
   Cpu,
   Zap,
   Pause,
+  Package,
+  FileCode2,
 } from 'lucide-react';
-import { apiFetch, buildAuthHeaders } from '../lib/api';
+import { apiFetch, buildAuthHeaders, getAuthToken } from '../lib/api';
 import type {
   Project,
   DatasetVersion,
@@ -42,6 +44,45 @@ interface TestDetectionItem {
   confidence: number;
 }
 
+type StreamQualityPreset = 'fast' | 'balanced' | 'hd';
+
+const STREAM_PRESETS: Record<
+  StreamQualityPreset,
+  { label: string; maxEdge: number; quality: number; imgsz: number }
+> = {
+  fast: {
+    label: 'Fast 480px (Low Latency / Ngrok)',
+    maxEdge: 480,
+    quality: 0.58,
+    imgsz: 480,
+  },
+  balanced: {
+    label: 'Balanced 640px',
+    maxEdge: 640,
+    quality: 0.68,
+    imgsz: 640,
+  },
+  hd: {
+    label: 'HD 960px',
+    maxEdge: 960,
+    quality: 0.78,
+    imgsz: 640,
+  },
+};
+
+function encodeBinaryFrame(jpegBuf: ArrayBuffer, seq: number): ArrayBuffer {
+  const out = new Uint8Array(16 + jpegBuf.byteLength);
+  const view = new DataView(out.buffer);
+  out[0] = 0x44; // 'D'
+  out[1] = 0x41; // 'A'
+  out[2] = 0x46; // 'F'
+  out[3] = 0x52; // 'R'
+  view.setUint32(4, seq >>> 0, false);
+  view.setFloat64(8, Date.now(), false);
+  out.set(new Uint8Array(jpegBuf), 16);
+  return out.buffer;
+}
+
 const EXPORT_FORMATS = ['YOLOv11', 'YOLOv8', 'YOLOv5', 'YOLO-NAS'];
 
 export function ExportDeployView({
@@ -60,7 +101,9 @@ export function ExportDeployView({
   const [selectedVersionId, setSelectedVersionId] = useState(
     initialVersionId || versions[0]?.id || ''
   );
-  const [downloading, setDownloading] = useState(false);
+  const [downloadingScope, setDownloadingScope] = useState<'full' | 'weights' | null>(null);
+  const [downloadingOnnx, setDownloadingOnnx] = useState(false);
+  const [snippetTab, setSnippetTab] = useState<'onnx' | 'train'>('onnx');
   const [copied, setCopied] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
@@ -69,18 +112,23 @@ export function ExportDeployView({
   const [inferenceDevice, setInferenceDevice] =
     useState<InferenceDeviceMode>('auto');
   const [confThreshold, setConfThreshold] = useState(0.25);
+  const [streamPreset, setStreamPreset] = useState<StreamQualityPreset>('fast');
   const [hardware, setHardware] =
     useState<HardwareCapabilitiesSnapshot | null>(null);
 
-  // Refs synced so live Webcam / RTSP loops pick up device/conf changes immediately
+  // Refs synced so live Webcam / RTSP loops pick up device/conf/preset changes immediately
   const deviceRef = useRef<InferenceDeviceMode>('auto');
   const confRef = useRef<number>(0.25);
+  const presetRef = useRef(STREAM_PRESETS.fast);
   useEffect(() => {
     deviceRef.current = inferenceDevice;
   }, [inferenceDevice]);
   useEffect(() => {
     confRef.current = confThreshold;
   }, [confThreshold]);
+  useEffect(() => {
+    presetRef.current = STREAM_PRESETS[streamPreset];
+  }, [streamPreset]);
 
   // Shared Detection Output State
   const [testing, setTesting] = useState(false);
@@ -88,6 +136,7 @@ export function ExportDeployView({
   const [testLatency, setTestLatency] = useState<number | null>(null);
   const [liveFps, setLiveFps] = useState<number | null>(null);
   const [activeDeviceLabel, setActiveDeviceLabel] = useState<string | null>(null);
+  const [transportBadge, setTransportBadge] = useState<string | null>(null);
   const [testModelSource, setTestModelSource] = useState<string | null>(null);
   const [testDetections, setTestDetections] = useState<TestDetectionItem[]>([]);
 
@@ -100,6 +149,9 @@ export function ExportDeployView({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const webcamStreamRef = useRef<MediaStream | null>(null);
+  const webcamWsRef = useRef<WebSocket | null>(null);
+  const webcamInFlightRef = useRef(0);
+  const webcamFrameTimesRef = useRef<number[]>([]);
   const webcamRunIdRef = useRef(0);
   const webcamAutoInferRef = useRef(true);
   const [webcamDevices, setWebcamDevices] = useState<MediaDeviceInfo[]>([]);
@@ -111,6 +163,21 @@ export function ExportDeployView({
   useEffect(() => {
     webcamAutoInferRef.current = webcamAutoInfer;
   }, [webcamAutoInfer]);
+
+  // Push live config changes over active WebSocket immediately
+  useEffect(() => {
+    const ws = webcamWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: 'config',
+          conf: confThreshold,
+          device: inferenceDevice,
+          imgsz: STREAM_PRESETS[streamPreset].imgsz,
+        })
+      );
+    }
+  }, [confThreshold, inferenceDevice, streamPreset]);
 
   // Mode 3: RTSP Realtime State
   const [rtspUrl, setRtspUrl] = useState('');
@@ -135,6 +202,14 @@ export function ExportDeployView({
   useEffect(() => {
     return () => {
       webcamRunIdRef.current += 1;
+      if (webcamWsRef.current) {
+        try {
+          webcamWsRef.current.close();
+        } catch {
+          // ignore
+        }
+        webcamWsRef.current = null;
+      }
       if (webcamStreamRef.current) {
         webcamStreamRef.current.getTracks().forEach((t) => t.stop());
         webcamStreamRef.current = null;
@@ -156,7 +231,22 @@ export function ExportDeployView({
     };
   }, [project.id]);
 
-  const pythonSnippet = `from ultralytics import YOLO
+  const latestTrainedPt = trainingRuns.find(
+    (r) => r.status === 'completed' && Boolean(r.weightsKey?.endsWith('.pt'))
+  );
+  const activeTargetName = latestTrainedPt?.targetModel || project.targetModel;
+  const activePtFilename = `${activeTargetName.toLowerCase()}_best.pt`;
+
+  const onnxSnippet = `from ultralytics import YOLO
+
+# Memuat model ${activeTargetName} .pt
+model = YOLO('/content/${activePtFilename}')
+
+# Mengekspor model ke format ONNX
+path_onnx = model.export(format='onnx')
+print(f"Model berhasil diekspor ke: {path_onnx}")`;
+
+  const trainSnippet = `from ultralytics import YOLO
 
 # Load exported DetectAnything ${project.targetModel} config
 model = YOLO("${project.targetModel.toLowerCase()}.pt")
@@ -166,14 +256,16 @@ results = model.train(data="data.yaml", epochs=50, imgsz=640)
 
 # Run edge inference
 preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
-    inferenceDevice === 'cpu' ? 'cpu' : inferenceDevice === 'gpu' ? '0' : '0'
+    inferenceDevice === 'cpu' ? 'cpu' : '0'
   }")`;
 
-  async function handleDownloadZip() {
-    setDownloading(true);
+  const activeSnippet = snippetTab === 'onnx' ? onnxSnippet : trainSnippet;
+
+  async function handleDownloadZip(scope: 'full' | 'weights') {
+    setDownloadingScope(scope);
     setDownloadError(null);
     try {
-      const qs = new URLSearchParams({ format });
+      const qs = new URLSearchParams({ format, scope });
       if (selectedVersionId) qs.set('versionId', selectedVersionId);
 
       const res = await fetch(
@@ -183,12 +275,18 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
           credentials: 'include',
         }
       );
-      if (!res.ok) throw new Error('Export download failed');
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(errJson?.error || 'Export download failed');
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${project.slug}-${format.toLowerCase()}.zip`;
+      a.download =
+        scope === 'weights'
+          ? `${project.slug}-weights-yaml.zip`
+          : `${project.slug}-${format.toLowerCase()}.zip`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -198,12 +296,45 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
         err instanceof Error ? err.message : 'Failed to download ZIP'
       );
     } finally {
-      setDownloading(false);
+      setDownloadingScope(null);
+    }
+  }
+
+  async function handleDownloadOnnx() {
+    setDownloadingOnnx(true);
+    setDownloadError(null);
+    try {
+      const res = await fetch(
+        `/api/projects/${project.id}/export-onnx?imgsz=640`,
+        {
+          headers: buildAuthHeaders(),
+          credentials: 'include',
+        }
+      );
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(errJson?.error || 'Failed to export ONNX model');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${project.slug}-${activeTargetName.toLowerCase()}_best.onnx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setDownloadError(
+        err instanceof Error ? err.message : 'Failed to download ONNX model'
+      );
+    } finally {
+      setDownloadingOnnx(false);
     }
   }
 
   function handleCopyCode() {
-    void navigator.clipboard.writeText(pythonSnippet);
+    void navigator.clipboard.writeText(activeSnippet);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   }
@@ -213,10 +344,35 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
     setTestDetections([]);
     setTestLatency(null);
     setLiveFps(null);
+    setTransportBadge(null);
+    webcamFrameTimesRef.current = [];
+  }
+
+  function recordCompletedFrameFps(): number {
+    const now = performance.now();
+    const list = webcamFrameTimesRef.current;
+    list.push(now);
+    while (list.length > 0 && now - list[0] > 1800) {
+      list.shift();
+    }
+    if (list.length >= 2) {
+      const spanSec = Math.max(0.2, (now - list[0]) / 1000);
+      return Number(((list.length - 1) / spanSec).toFixed(1));
+    }
+    return 1.0;
   }
 
   function stopWebcam() {
     webcamRunIdRef.current += 1;
+    webcamInFlightRef.current = 0;
+    if (webcamWsRef.current) {
+      try {
+        webcamWsRef.current.close();
+      } catch {
+        // ignore
+      }
+      webcamWsRef.current = null;
+    }
     if (webcamStreamRef.current) {
       webcamStreamRef.current.getTracks().forEach((t) => t.stop());
       webcamStreamRef.current = null;
@@ -298,9 +454,9 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
   }
 
   // ==========================================
-  // MODE 2: WEBCAM REALTIME
+  // MODE 2: WEBCAM REALTIME (WS BINARY + HTTP FALLBACK)
   // ==========================================
-  function captureWebcamFrameDataUrl(): string | null {
+  function drawWebcamToCanvas(): HTMLCanvasElement | null {
     const video = videoRef.current;
     if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
       return null;
@@ -310,7 +466,7 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
       canvas = document.createElement('canvas');
       captureCanvasRef.current = canvas;
     }
-    const maxEdge = 960;
+    const { maxEdge } = presetRef.current;
     const scale = Math.min(1, maxEdge / Math.max(video.videoWidth, video.videoHeight));
     const w = Math.max(64, Math.round(video.videoWidth * scale));
     const h = Math.max(64, Math.round(video.videoHeight * scale));
@@ -321,10 +477,90 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
     ctx.drawImage(video, 0, 0, w, h);
-    return canvas.toDataURL('image/jpeg', 0.8);
+    return canvas;
   }
 
-  async function runWebcamLoop(runId: number) {
+  function captureWebcamFrameDataUrl(): string | null {
+    const canvas = drawWebcamToCanvas();
+    if (!canvas) return null;
+    return canvas.toDataURL('image/jpeg', presetRef.current.quality);
+  }
+
+  function captureWebcamFrameBlob(): Promise<Blob | null> {
+    const canvas = drawWebcamToCanvas();
+    if (!canvas) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      canvas.toBlob(
+        (blob) => resolve(blob),
+        'image/jpeg',
+        presetRef.current.quality
+      );
+    });
+  }
+
+  function openLiveWebSocket(runId: number): Promise<WebSocket | null> {
+    return new Promise((resolve) => {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const token = getAuthToken();
+      const qs = new URLSearchParams({ projectId: project.id });
+      if (token) qs.set('token', token);
+      const wsUrl = `${proto}//${window.location.host}/ws/live-infer?${qs.toString()}`;
+
+      let settled = false;
+      const ws = new WebSocket(wsUrl);
+      const timeout = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          resolve(null);
+        }
+      }, 3500);
+
+      ws.onopen = () => {
+        if (webcamRunIdRef.current !== runId) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          if (!settled) {
+            settled = true;
+            window.clearTimeout(timeout);
+            resolve(null);
+          }
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            type: 'config',
+            conf: confRef.current,
+            device: deviceRef.current,
+            imgsz: presetRef.current.imgsz,
+          })
+        );
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timeout);
+          resolve(ws);
+        }
+      };
+
+      ws.onerror = () => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timeout);
+          resolve(null);
+        }
+      };
+    });
+  }
+
+  async function runWebcamHttpLoop(runId: number) {
+    setTransportBadge('HTTP');
     while (webcamRunIdRef.current === runId) {
       if (!webcamAutoInferRef.current) {
         await new Promise((r) => setTimeout(r, 120));
@@ -333,11 +569,10 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
 
       const frameUrl = captureWebcamFrameDataUrl();
       if (!frameUrl) {
-        await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 80));
         continue;
       }
 
-      const tickStart = performance.now();
       setTesting(true);
       try {
         const res = await apiFetch<{
@@ -352,13 +587,13 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
             mimeType: 'image/jpeg',
             conf: confRef.current,
             device: deviceRef.current,
+            imgsz: presetRef.current.imgsz,
           }),
         });
         if (webcamRunIdRef.current !== runId) break;
-        const roundTripMs = Math.max(1, performance.now() - tickStart);
         setTestDetections(res.detections);
         setTestLatency(res.inferenceMs);
-        setLiveFps(Number((1000 / roundTripMs).toFixed(1)));
+        setLiveFps(recordCompletedFrameFps());
         setActiveDeviceLabel(res.device ? res.device.toUpperCase() : null);
         setTestModelSource(res.modelSource || null);
         setTestError(null);
@@ -367,18 +602,114 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
         const msg =
           err instanceof Error ? err.message : 'Webcam inference error';
         setTestError(msg);
-        // Pause auto-inference on explicit GPU config error so errors don't spam
         if (/GPU inference requested/i.test(msg)) {
           setWebcamAutoInfer(false);
         }
-        await new Promise((r) => setTimeout(r, 600));
+        await new Promise((r) => setTimeout(r, 500));
       } finally {
         if (webcamRunIdRef.current === runId) {
           setTesting(false);
         }
       }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  }
 
-      await new Promise((r) => setTimeout(r, 25));
+  async function runWebcamLoop(runId: number) {
+    const ws = await openLiveWebSocket(runId);
+    if (webcamRunIdRef.current !== runId) {
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    if (!ws) {
+      await runWebcamHttpLoop(runId);
+      return;
+    }
+
+    webcamWsRef.current = ws;
+    webcamInFlightRef.current = 0;
+    setTransportBadge('WS Binary');
+
+    let wsClosed = false;
+    let seq = 0;
+
+    ws.onmessage = (ev) => {
+      if (webcamRunIdRef.current !== runId) return;
+      webcamInFlightRef.current = Math.max(0, webcamInFlightRef.current - 1);
+      setTesting(webcamInFlightRef.current > 0);
+      try {
+        const msg = JSON.parse(String(ev.data)) as {
+          type?: string;
+          detections?: TestDetectionItem[];
+          inferenceMs?: number;
+          device?: string;
+          modelSource?: string;
+          error?: string;
+        };
+        if (msg.type === 'detections') {
+          setTestDetections(msg.detections || []);
+          setTestLatency(msg.inferenceMs ?? null);
+          setLiveFps(recordCompletedFrameFps());
+          setActiveDeviceLabel(msg.device ? msg.device.toUpperCase() : null);
+          setTestModelSource(msg.modelSource || null);
+          setTestError(null);
+        } else if (msg.type === 'error' && msg.error) {
+          setTestError(msg.error);
+          if (/GPU inference requested/i.test(msg.error)) {
+            setWebcamAutoInfer(false);
+          }
+        }
+      } catch {
+        // ignore non-JSON
+      }
+    };
+
+    ws.onclose = () => {
+      wsClosed = true;
+      if (webcamWsRef.current === ws) {
+        webcamWsRef.current = null;
+      }
+    };
+
+    while (webcamRunIdRef.current === runId && !wsClosed) {
+      if (!webcamAutoInferRef.current || ws.readyState !== WebSocket.OPEN) {
+        await new Promise((r) => setTimeout(r, 90));
+        continue;
+      }
+
+      // Pipeline up to 2 frames so ngrok RTT overlaps inference while server keeps only latest frame
+      if (webcamInFlightRef.current >= 2 || ws.bufferedAmount > 128 * 1024) {
+        await new Promise((r) => setTimeout(r, 15));
+        continue;
+      }
+
+      const blob = await captureWebcamFrameBlob();
+      if (!blob || webcamRunIdRef.current !== runId || ws.readyState !== WebSocket.OPEN) {
+        await new Promise((r) => setTimeout(r, 40));
+        continue;
+      }
+
+      const buf = await blob.arrayBuffer();
+      if (webcamRunIdRef.current !== runId || ws.readyState !== WebSocket.OPEN) break;
+
+      seq += 1;
+      webcamInFlightRef.current += 1;
+      setTesting(true);
+      ws.send(encodeBinaryFrame(buf, seq));
+
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    // Fallback to HTTP loop if WS unexpectedly dropped while camera stays active
+    if (webcamRunIdRef.current === runId && wsClosed) {
+      await runWebcamHttpLoop(runId);
     }
   }
 
@@ -491,16 +822,17 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
             sessionId,
             conf: confRef.current,
             device: deviceRef.current,
+            imgsz: presetRef.current.imgsz,
           }),
         });
         if (rtspRunIdRef.current !== runId) break;
-        const roundTripMs = Math.max(1, performance.now() - tickStart);
         setRtspFrame(res.frameBase64);
         setTestDetections(res.detections);
         setTestLatency(res.inferenceMs);
-        setLiveFps(Number((1000 / roundTripMs).toFixed(1)));
+        setLiveFps(recordCompletedFrameFps());
         setActiveDeviceLabel(res.device ? res.device.toUpperCase() : null);
         setTestModelSource(res.modelSource || null);
+        setTransportBadge('RTSP');
         setTestError(null);
       } catch (err) {
         if (rtspRunIdRef.current !== runId) break;
@@ -712,32 +1044,110 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={handleDownloadZip}
-              disabled={downloading}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#6927FF] hover:bg-[#571CE0] disabled:opacity-60 text-white text-sm font-semibold px-4 py-2.5 transition-colors cursor-pointer"
-            >
-              {downloading ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Bundling ZIP from RustFS...</span>
-                </>
-              ) : (
-                <>
-                  <Download className="w-4 h-4" />
-                  <span>Download {format} ZIP Bundle</span>
-                </>
-              )}
-            </button>
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadZip('weights')}
+                  disabled={downloadingScope !== null || downloadingOnnx}
+                  className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#6927FF] hover:bg-[#571CE0] disabled:opacity-60 text-white text-xs font-semibold px-3.5 py-2.5 transition-colors cursor-pointer"
+                >
+                  {downloadingScope === 'weights' ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Zipping Weights...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Zap className="w-4 h-4" />
+                      <span>Weights + data.yaml Only</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleDownloadOnnx}
+                  disabled={
+                    downloadingScope !== null ||
+                    downloadingOnnx ||
+                    !latestTrainedPt
+                  }
+                  title={
+                    latestTrainedPt
+                      ? `Convert ${activePtFilename} & download .onnx`
+                      : 'Train model (.pt) first to export ONNX'
+                  }
+                  className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#0EA5A4] bg-teal-50/70 hover:bg-teal-50 disabled:opacity-50 text-[#0F766E] text-xs font-semibold px-3.5 py-2.5 transition-colors cursor-pointer"
+                >
+                  {downloadingOnnx ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Converting ONNX...</span>
+                    </>
+                  ) : (
+                    <>
+                      <FileCode2 className="w-4 h-4" />
+                      <span>Download ONNX (.onnx)</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => handleDownloadZip('full')}
+                disabled={downloadingScope !== null || downloadingOnnx}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-800 text-xs font-semibold px-4 py-2.5 transition-colors cursor-pointer"
+              >
+                {downloadingScope === 'full' ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-[#6927FF]" />
+                    <span>Bundling Full Dataset + Weights from RustFS...</span>
+                  </>
+                ) : (
+                  <>
+                    <Package className="w-4 h-4 text-[#6927FF]" />
+                    <span>Download Full Dataset + Weights ({format} ZIP)</span>
+                  </>
+                )}
+              </button>
+
+              <p className="text-[11px] text-slate-500">
+                Gunakan <b>Weights + data.yaml Only</b> untuk download cepat tanpa menunggu bundling gambar dataset.
+                {!latestTrainedPt && ' Selesaikan training .pt untuk mengaktifkan Download ONNX (.onnx).'}
+              </p>
+            </div>
           </div>
 
-          {/* Code Snippet */}
+          {/* Code Snippets: Convert to ONNX | Train & Inference */}
           <div className="pt-4 border-t border-slate-100">
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-semibold text-slate-700">
-                Ultralytics {format} Python Snippet
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSnippetTab('onnx')}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    snippetTab === 'onnx'
+                      ? 'bg-white text-slate-900 shadow-xs border border-slate-200'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Convert .pt → ONNX
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSnippetTab('train')}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    snippetTab === 'train'
+                      ? 'bg-white text-slate-900 shadow-xs border border-slate-200'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Train &amp; Predict ({format})
+                </button>
+              </div>
+
               <button
                 type="button"
                 onClick={handleCopyCode}
@@ -757,7 +1167,7 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
               </button>
             </div>
             <pre className="rounded-lg bg-[#130F26] text-slate-100 p-4 text-[11px] font-mono overflow-x-auto leading-relaxed">
-              {pythonSnippet}
+              {activeSnippet}
             </pre>
           </div>
         </div>
@@ -785,6 +1195,7 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
                 {liveFps !== null ? ` · ${liveFps} FPS` : ''}
                 {` · ${testDetections.length} obj`}
                 {activeDeviceLabel ? ` · ${activeDeviceLabel}` : ''}
+                {transportBadge ? ` · ${transportBadge}` : ''}
               </div>
             )}
           </div>
@@ -914,6 +1325,29 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
                 <span>0.85 (strict)</span>
               </div>
             </div>
+
+            {sourceMode !== 'upload' && (
+              <div className="sm:col-span-2 pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[11px] font-semibold text-slate-700">
+                  Stream Resolution & Bandwidth (Ngrok Speed)
+                </label>
+                <select
+                  value={streamPreset}
+                  onChange={(e) =>
+                    setStreamPreset(e.target.value as StreamQualityPreset)
+                  }
+                  className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-mono text-slate-800 focus:border-[#6927FF] focus:outline-none"
+                >
+                  {(Object.keys(STREAM_PRESETS) as StreamQualityPreset[]).map(
+                    (key) => (
+                      <option key={key} value={key}>
+                        {STREAM_PRESETS[key].label}
+                      </option>
+                    )
+                  )}
+                </select>
+              </div>
+            )}
           </div>
 
           <input

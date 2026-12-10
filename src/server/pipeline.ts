@@ -30,6 +30,7 @@ const TRAIN_TEMP_ROOT = path.resolve(os.tmpdir(), 'detectanything-train-jobs');
 const WEIGHTS_CACHE_ROOT = path.resolve(os.tmpdir(), 'detectanything-weights-cache');
 const TRAIN_WORKER_PATH = path.resolve(process.cwd(), 'python/train_yolo_worker.py');
 const INFER_WORKER_PATH = path.resolve(process.cwd(), 'python/yolo_infer_worker.py');
+const EXPORT_ONNX_WORKER_PATH = path.resolve(process.cwd(), 'python/export_onnx_worker.py');
 
 const PREPROCESSING_VALID_IDS = new Set<PreprocessingStepId>([
   'auto-orient',
@@ -2300,7 +2301,13 @@ class YoloInferDaemon {
 
   infer(
     pythonBin: string,
-    payload: { weights: string; image: string; conf: number; device: 'auto' | 'cpu' | 'gpu' }
+    payload: {
+      weights: string;
+      image_b64: string;
+      conf: number;
+      device: 'auto' | 'cpu' | 'gpu';
+      imgsz?: number;
+    }
   ) {
     const run = async () => {
       await this.ensureStarted(pythonBin);
@@ -2341,11 +2348,18 @@ class YoloInferDaemon {
 
 const yoloInferDaemon = new YoloInferDaemon();
 
+const ptWeightsCache = new Map<
+  string,
+  { localPtPath: string; targetModel: string; checkedAt: number }
+>();
+
 export async function runTrainedYoloInference(params: {
   projectId: string;
   imageBuffer: Buffer;
   conf?: number;
   device?: 'auto' | 'cpu' | 'gpu';
+  imgsz?: number;
+  skipSharp?: boolean;
 }): Promise<{
   detections: Array<{
     className: string;
@@ -2373,6 +2387,90 @@ export async function runTrainedYoloInference(params: {
     );
   }
 
+  const now = Date.now();
+  let cachedPt = ptWeightsCache.get(params.projectId);
+  if (!cachedPt || now - cachedPt.checkedAt > 15_000) {
+    const runs = await db
+      .select()
+      .from(trainingRuns)
+      .where(eq(trainingRuns.projectId, params.projectId))
+      .orderBy(desc(trainingRuns.startedAt));
+
+    const ptRun = runs.find(
+      (r) => r.status === 'completed' && r.weightsKey && r.weightsKey.endsWith('.pt')
+    );
+    if (!ptRun || !ptRun.weightsKey) {
+      ptWeightsCache.delete(params.projectId);
+      return null;
+    }
+
+    await fs.mkdir(WEIGHTS_CACHE_ROOT, { recursive: true });
+    const localPtPath = path.resolve(WEIGHTS_CACHE_ROOT, `${ptRun.id}_best.pt`);
+    if (!localPtPath.startsWith(WEIGHTS_CACHE_ROOT + path.sep)) {
+      return null;
+    }
+
+    let hasCachedPt = false;
+    try {
+      await fs.access(localPtPath);
+      hasCachedPt = true;
+    } catch {
+      hasCachedPt = false;
+    }
+
+    if (!hasCachedPt) {
+      const ptBuf = await getStorageObject(ptRun.weightsKey);
+      await fs.writeFile(localPtPath, ptBuf);
+    }
+
+    cachedPt = {
+      localPtPath,
+      targetModel: ptRun.targetModel,
+      checkedAt: now,
+    };
+    ptWeightsCache.set(params.projectId, cachedPt);
+  }
+
+  const isAlreadyJpeg =
+    params.skipSharp === true &&
+    params.imageBuffer.length > 2 &&
+    params.imageBuffer[0] === 0xff &&
+    params.imageBuffer[1] === 0xd8;
+
+  const jpegBuf = isAlreadyJpeg
+    ? params.imageBuffer
+    : await sharp(params.imageBuffer).rotate().jpeg({ quality: 88 }).toBuffer();
+
+  const imgsz = Number.isFinite(Number(params.imgsz))
+    ? Math.max(256, Math.min(1280, Math.round(Number(params.imgsz))))
+    : 640;
+
+  const out = await yoloInferDaemon.infer(hw.pythonBin, {
+    weights: cachedPt.localPtPath,
+    image_b64: jpegBuf.toString('base64'),
+    conf: params.conf ?? 0.25,
+    device: devicePref,
+    imgsz,
+  });
+
+  return {
+    detections: out.detections,
+    targetModel: cachedPt.targetModel,
+    device: out.device,
+  };
+}
+
+export async function exportProjectTrainedOnnx(params: {
+  projectId: string;
+  imgsz?: number;
+}): Promise<{ buffer: Buffer; filename: string; targetModel: string }> {
+  const [project] = await db
+    .select()
+    .from(projects)
+    .where(eq(projects.id, params.projectId))
+    .limit(1);
+  if (!project) throw new Error('Project not found');
+
   const runs = await db
     .select()
     .from(trainingRuns)
@@ -2383,62 +2481,147 @@ export async function runTrainedYoloInference(params: {
     (r) => r.status === 'completed' && r.weightsKey && r.weightsKey.endsWith('.pt')
   );
   if (!ptRun || !ptRun.weightsKey) {
-    return null;
+    throw new Error(
+      'Trained .pt model weights are not available yet. Complete YOLO training first before exporting to ONNX.'
+    );
   }
+
+  const targetSlug = ptRun.targetModel.toLowerCase();
+  const filename = `${project.slug}-${targetSlug}_best.onnx`;
 
   await fs.mkdir(WEIGHTS_CACHE_ROOT, { recursive: true });
   const localPtPath = path.resolve(WEIGHTS_CACHE_ROOT, `${ptRun.id}_best.pt`);
-  if (!localPtPath.startsWith(WEIGHTS_CACHE_ROOT + path.sep)) {
-    return null;
+  const localOnnxPath = path.resolve(WEIGHTS_CACHE_ROOT, `${ptRun.id}_best.onnx`);
+  if (
+    !localPtPath.startsWith(WEIGHTS_CACHE_ROOT + path.sep) ||
+    !localOnnxPath.startsWith(WEIGHTS_CACHE_ROOT + path.sep)
+  ) {
+    throw new Error('Invalid weights cache path');
   }
 
-  let hasCachedPt = false;
+  // 1. Check local disk cache first
+  try {
+    const cachedBuf = await fs.readFile(localOnnxPath);
+    if (cachedBuf.length > 0) {
+      return { buffer: cachedBuf, filename, targetModel: ptRun.targetModel };
+    }
+  } catch {
+    // not cached locally yet
+  }
+
+  // 2. Check RustFS/S3 storage cache
+  const onnxStorageKey = ptRun.weightsKey.replace(/\.pt$/, '.onnx');
+  try {
+    const storedOnnx = await getStorageObject(onnxStorageKey);
+    if (storedOnnx.length > 0) {
+      await fs.writeFile(localOnnxPath, storedOnnx).catch(() => {});
+      return { buffer: storedOnnx, filename, targetModel: ptRun.targetModel };
+    }
+  } catch {
+    // not exported to storage yet
+  }
+
+  // 3. Convert .pt -> .onnx using Ultralytics Python worker
+  const hw = await detectHardwareCapabilities();
+  if (!hw.pythonAvailable || !hw.ultralyticsAvailable || !hw.pythonBin) {
+    throw new Error(
+      'Python & Ultralytics runtime are required on the server to convert .pt to .onnx. Use the Python ONNX export snippet locally/Colab if running CPU-only node.'
+    );
+  }
+
+  let hasPt = false;
   try {
     await fs.access(localPtPath);
-    hasCachedPt = true;
+    hasPt = true;
   } catch {
-    hasCachedPt = false;
+    hasPt = false;
   }
-
-  if (!hasCachedPt) {
+  if (!hasPt) {
     const ptBuf = await getStorageObject(ptRun.weightsKey);
     await fs.writeFile(localPtPath, ptBuf);
   }
 
-  const tmpImgPath = path.resolve(
-    WEIGHTS_CACHE_ROOT,
-    `infer_${crypto.randomUUID()}.jpg`
-  );
-  try {
-    const jpegBuf = await sharp(params.imageBuffer)
-      .rotate()
-      .jpeg({ quality: 90 })
-      .toBuffer();
-    await fs.writeFile(tmpImgPath, jpegBuf);
+  const imgsz = Number.isFinite(Number(params.imgsz))
+    ? Math.max(256, Math.min(1280, Math.round(Number(params.imgsz))))
+    : 640;
 
-    const out = await yoloInferDaemon.infer(hw.pythonBin, {
-      weights: localPtPath,
-      image: tmpImgPath,
-      conf: params.conf ?? 0.25,
-      device: devicePref,
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(
+      hw.pythonBin!,
+      [
+        EXPORT_ONNX_WORKER_PATH,
+        '--weights',
+        localPtPath,
+        '--out',
+        localOnnxPath,
+        '--imgsz',
+        String(imgsz),
+      ],
+      {
+        cwd: process.cwd(),
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      }
+    );
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf-8')));
+    child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf-8')));
+
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error('ONNX export timed out after 180s'));
+    }, 180_000);
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
     });
 
-    return {
-      detections: out.detections,
-      targetModel: ptRun.targetModel,
-      device: out.device,
-    };
-  } finally {
-    await fs.rm(tmpImgPath, { force: true }).catch(() => {});
-  }
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const lastLine = stdout.trim().split('\n').pop() || '';
+      if (lastLine.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(lastLine) as { ok?: boolean; error?: string };
+          if (parsed.ok) {
+            resolve();
+            return;
+          }
+          if (parsed.error) {
+            reject(new Error(parsed.error));
+            return;
+          }
+        } catch {
+          // fallback below
+        }
+      }
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(stderr.slice(-300) || `ONNX export exited with code ${code}`));
+      }
+    });
+  });
+
+  const onnxBuf = await fs.readFile(localOnnxPath);
+  void putStorageObject(onnxStorageKey, onnxBuf, 'application/octet-stream').catch(
+    () => {}
+  );
+
+  return { buffer: onnxBuf, filename, targetModel: ptRun.targetModel };
 }
 
 export async function createDatasetZipStream(params: {
   projectId: string;
   versionId?: string;
   format: string;
+  scope?: 'full' | 'weights';
 }): Promise<{ archive: Archiver; filename: string }> {
   const { projectId, versionId, format } = params;
+  const scope = params.scope === 'weights' ? 'weights' : 'full';
 
   const [project] = await db
     .select()
@@ -2446,24 +2629,6 @@ export async function createDatasetZipStream(params: {
     .where(eq(projects.id, projectId))
     .limit(1);
   if (!project) throw new Error('Project not found');
-
-  const projectImages = await db
-    .select()
-    .from(images)
-    .where(eq(images.projectId, projectId));
-  const usable = projectImages.filter((img) => img.status !== 'rejected');
-
-  const projectAnns = await db
-    .select()
-    .from(annotations)
-    .where(eq(annotations.projectId, projectId));
-
-  const annsByImg = new Map<string, typeof projectAnns>();
-  for (const a of projectAnns) {
-    const list = annsByImg.get(a.imageId) || [];
-    list.push(a);
-    annsByImg.set(a.imageId, list);
-  }
 
   let versionNumber = 1;
   if (versionId) {
@@ -2475,71 +2640,104 @@ export async function createDatasetZipStream(params: {
     if (ver) versionNumber = ver.versionNumber;
   }
 
-  const archive = new ZipArchive({ zlib: { level: 6 } });
+  const archive = new ZipArchive({
+    zlib: { level: scope === 'weights' ? 6 : 1 },
+  });
 
   const yamlText = buildDataYaml(`./${project.slug}`, project.classes);
   archive.append(yamlText, { name: 'data.yaml' });
 
-  const readmeText = [
-    `DetectAnything Export Bundle`,
-    `Project: ${project.name}`,
-    `Format: ${format}`,
-    `Task: ${project.taskType}`,
-    `Autodistill Base Model: ${project.baseModel}`,
-    `Target YOLO Architecture: ${project.targetModel}`,
-    `Version: v${versionNumber}`,
-    `Images: ${usable.length}`,
-    `Classes: ${project.classes.map((c) => c.name).join(', ')}`,
-    `Exported: ${new Date().toISOString()}`,
-  ].join('\n');
-  archive.append(readmeText, { name: 'README.dataset.txt' });
+  let imageCount = 0;
 
-  for (const img of usable) {
-    try {
-      const buf = await getStorageObject(
-        img.storageKey,
-        img.storageBucket,
-        img.storageBackend
-      );
-      const baseName = img.filename.replace(/\.[^.]+$/, '');
-      const ext = img.filename.includes('.')
-        ? img.filename.slice(img.filename.lastIndexOf('.'))
-        : '.jpg';
-      archive.append(buf, { name: `${img.split}/images/${baseName}${ext}` });
+  if (scope === 'full') {
+    const projectImages = await db
+      .select()
+      .from(images)
+      .where(eq(images.projectId, projectId));
+    const usable = projectImages.filter((img) => img.status !== 'rejected');
+    imageCount = usable.length;
 
-      const labelTxt = formatYoloLabelLines(
-        annsByImg.get(img.id) || [],
-        project.taskType
-      );
-      archive.append(labelTxt, { name: `${img.split}/labels/${baseName}.txt` });
-    } catch {
-      // Skip missing storage object gracefully
+    const projectAnns = await db
+      .select()
+      .from(annotations)
+      .where(eq(annotations.projectId, projectId));
+
+    const annsByImg = new Map<string, typeof projectAnns>();
+    for (const a of projectAnns) {
+      const list = annsByImg.get(a.imageId) || [];
+      list.push(a);
+      annsByImg.set(a.imageId, list);
+    }
+
+    for (const img of usable) {
+      try {
+        const buf = await getStorageObject(
+          img.storageKey,
+          img.storageBucket,
+          img.storageBackend
+        );
+        const baseName = img.filename.replace(/\.[^.]+$/, '');
+        const ext = img.filename.includes('.')
+          ? img.filename.slice(img.filename.lastIndexOf('.'))
+          : '.jpg';
+        archive.append(buf, { name: `${img.split}/images/${baseName}${ext}` });
+
+        const labelTxt = formatYoloLabelLines(
+          annsByImg.get(img.id) || [],
+          project.taskType
+        );
+        archive.append(labelTxt, { name: `${img.split}/labels/${baseName}.txt` });
+      } catch {
+        // Skip missing storage object gracefully
+      }
     }
   }
 
-  const [latestRun] = await db
+  const runs = await db
     .select()
     .from(trainingRuns)
     .where(eq(trainingRuns.projectId, projectId))
-    .orderBy(desc(trainingRuns.startedAt))
-    .limit(1);
-  if (latestRun?.weightsKey) {
+    .orderBy(desc(trainingRuns.startedAt));
+  const bestRun =
+    runs.find(
+      (r) => r.status === 'completed' && r.weightsKey && r.weightsKey.endsWith('.pt')
+    ) || runs.find((r) => Boolean(r.weightsKey));
+
+  if (bestRun?.weightsKey) {
     try {
-      const weightsBuf = await getStorageObject(latestRun.weightsKey);
-      const isPt = latestRun.weightsKey.endsWith('.pt');
+      const weightsBuf = await getStorageObject(bestRun.weightsKey);
+      const isPt = bestRun.weightsKey.endsWith('.pt');
       archive.append(weightsBuf, {
         name: isPt
-          ? `weights/${latestRun.targetModel.toLowerCase()}_best.pt`
-          : `weights/${latestRun.targetModel.toLowerCase()}_manifest.json`,
+          ? `weights/${bestRun.targetModel.toLowerCase()}_best.pt`
+          : `weights/${bestRun.targetModel.toLowerCase()}_manifest.json`,
       });
     } catch {
       // Optional
     }
   }
 
+  const readmeText = [
+    `DetectAnything Export Bundle`,
+    `Project: ${project.name}`,
+    `Bundle: ${scope === 'weights' ? 'Weights + data.yaml only' : 'Full Dataset + Weights'}`,
+    `Format: ${format}`,
+    `Task: ${project.taskType}`,
+    `Autodistill Base Model: ${project.baseModel}`,
+    `Target YOLO Architecture: ${project.targetModel}`,
+    `Version: v${versionNumber}`,
+    ...(scope === 'full' ? [`Images: ${imageCount}`] : []),
+    `Classes: ${project.classes.map((c) => c.name).join(', ')}`,
+    `Exported: ${new Date().toISOString()}`,
+  ].join('\n');
+  archive.append(readmeText, { name: 'README.dataset.txt' });
+
   archive.finalize();
   return {
     archive,
-    filename: `${project.slug}-v${versionNumber}-${format.toLowerCase()}.zip`,
+    filename:
+      scope === 'weights'
+        ? `${project.slug}-v${versionNumber}-weights-yaml.zip`
+        : `${project.slug}-v${versionNumber}-${format.toLowerCase()}.zip`,
   };
 }

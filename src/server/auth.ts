@@ -117,6 +117,37 @@ function extractToken(req: Request): { token: string | null; viaCookie: boolean 
   return { token: null, viaCookie: false };
 }
 
+export async function resolveSessionFromCredentials(
+  cookieHeader?: string,
+  bearerOrQueryToken?: string | null
+): Promise<{ id: string; email: string; name: string } | null> {
+  let token =
+    typeof bearerOrQueryToken === 'string' && bearerOrQueryToken.trim()
+      ? bearerOrQueryToken.trim()
+      : null;
+  if (!token) {
+    const cookies = parseCookies(cookieHeader);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      token = cookies[SESSION_COOKIE_NAME];
+    }
+  }
+  if (!token) return null;
+
+  const tokenHash = hashToken(token);
+  const rows = await db
+    .select({
+      id: users.id,
+      email: users.email,
+      name: users.name,
+    })
+    .from(sessions)
+    .innerJoin(users, eq(sessions.userId, users.id))
+    .where(and(eq(sessions.tokenHash, tokenHash), gt(sessions.expiresAt, new Date())))
+    .limit(1);
+
+  return rows[0] || null;
+}
+
 export async function resolveSessionUser(req: Request): Promise<{
   user: { id: string; email: string; name: string } | null;
   token: string | null;
