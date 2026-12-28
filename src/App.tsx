@@ -568,6 +568,12 @@ export default function App() {
                   onRefresh={() => refreshWorkspace(workspace.project.id)}
                   onOpenEditor={(imgId) => setEditorImageId(imgId)}
                   onProceedToTrain={() => setActiveTab('versions')}
+                  onProjectDeleted={async () => {
+                    setSelectedProjectId(null);
+                    setWorkspace(null);
+                    setHomeView('projects');
+                    await refreshProjects();
+                  }}
                 />
               )}
 

@@ -21,6 +21,7 @@ import {
   ZoomOut,
   Loader2,
   Save,
+  RotateCcw,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type {
@@ -68,6 +69,7 @@ export function ManualEditorModal({
   const [zoom, setZoom] = useState(1);
   const [saving, setSaving] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
+  const [confirmDeleteImg, setConfirmDeleteImg] = useState(false);
   const [threshold, setThreshold] = useState(0.28);
   const [visionStatus, setVisionStatus] = useState<VisionEngineStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -119,6 +121,7 @@ export function ManualEditorModal({
     setDragBox(null);
     setStatusError(null);
     setNaturalDims(null);
+    setConfirmDeleteImg(false);
   }, [currentImage?.id, allAnnotations]);
 
   // Keyboard shortcuts (A = Approve, R = Reject, B = Box, P = Polygon, V = Select, Delete = remove)
@@ -334,7 +337,7 @@ export function ManualEditorModal({
   }
 
   async function handleSaveAndStatus(
-    newStatus?: 'approved' | 'rejected' | 'todo',
+    newStatus?: 'unannotated' | 'approved' | 'rejected' | 'todo',
     advanceNext = false
   ) {
     if (!currentImage) return;
@@ -355,6 +358,73 @@ export function ManualEditorModal({
     } catch (err) {
       setStatusError(
         err instanceof Error ? err.message : 'Failed to save annotations'
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleResetImageAnnotations() {
+    if (!currentImage) return;
+    setSaving(true);
+    setStatusError(null);
+    try {
+      await apiFetch(`/api/images/${currentImage.id}/annotations`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          annotations: [],
+          status: 'unannotated',
+        }),
+      });
+      pushHistory();
+      setLocalAnns([]);
+      setSelectedId(null);
+      await onRefresh();
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : 'Failed to clear annotations'
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleChangeSplit(newSplit: 'train' | 'valid' | 'test') {
+    if (!currentImage || currentImage.split === newSplit) return;
+    setSaving(true);
+    setStatusError(null);
+    try {
+      await apiFetch(`/api/images/${currentImage.id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ split: newSplit }),
+      });
+      await onRefresh();
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : 'Failed to update split'
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDeleteCurrentImage() {
+    if (!currentImage) return;
+    setSaving(true);
+    setStatusError(null);
+    try {
+      const remainingAfter = images.length - 1;
+      await apiFetch(`/api/images/${currentImage.id}`, { method: 'DELETE' });
+      setConfirmDeleteImg(false);
+      await onRefresh();
+      if (remainingAfter <= 0) {
+        onClose();
+      } else if (currentIdx >= remainingAfter) {
+        setCurrentIdx(remainingAfter - 1);
+      }
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : 'Failed to delete image'
       );
     } finally {
       setSaving(false);
@@ -617,6 +687,73 @@ export function ManualEditorModal({
                   </div>
                 );
               })
+            )}
+          </div>
+
+          {/* Image Split & Manage Controls */}
+          <div className="mt-4 pt-3 border-t border-white/10 space-y-2.5">
+            <div>
+              <label className="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">
+                Dataset Split
+              </label>
+              <select
+                value={currentImage.split}
+                onChange={(e) =>
+                  handleChangeSplit(e.target.value as 'train' | 'valid' | 'test')
+                }
+                disabled={saving}
+                className="w-full rounded-md bg-[#111420] border border-white/15 px-2.5 py-1.5 text-xs text-white focus:border-[#6927FF] focus:outline-none"
+              >
+                <option value="train">train</option>
+                <option value="valid">valid</option>
+                <option value="test">test</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleResetImageAnnotations}
+              disabled={saving || (localAnns.length === 0 && currentImage.status === 'unannotated')}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-950/40 hover:bg-amber-900/50 disabled:opacity-40 text-amber-200 text-[11px] font-semibold py-1.5 px-2.5 cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset Anotasi Gambar</span>
+            </button>
+
+            {confirmDeleteImg ? (
+              <div className="rounded-md border border-red-500/40 bg-red-950/60 p-2 space-y-2">
+                <p className="text-[10px] text-red-200">
+                  Hapus gambar ini permanen dari dataset?
+                </p>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteImg(false)}
+                    disabled={saving}
+                    className="flex-1 rounded bg-white/10 hover:bg-white/20 text-[10px] font-semibold text-white py-1 cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDeleteCurrentImage}
+                    disabled={saving}
+                    className="flex-1 rounded bg-red-600 hover:bg-red-700 text-[10px] font-semibold text-white py-1 cursor-pointer"
+                  >
+                    Hapus
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteImg(true)}
+                disabled={saving}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-red-500/30 bg-red-950/40 hover:bg-red-900/60 disabled:opacity-40 text-red-200 text-[11px] font-semibold py-1.5 px-2.5 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Hapus Gambar Ini</span>
+              </button>
             )}
           </div>
         </aside>

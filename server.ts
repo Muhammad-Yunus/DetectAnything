@@ -793,7 +793,7 @@ async function startServer() {
             .select()
             .from(images)
             .where(eq(images.projectId, proj.id))
-            .orderBy(desc(images.createdAt)),
+            .orderBy(asc(images.createdAt), asc(images.id)),
           db
             .select()
             .from(annotations)
@@ -1352,6 +1352,14 @@ async function startServer() {
           ? req.body.imageIds.filter((id: string) => isValidUuid(id))
           : [];
         const autoApprove = Boolean(req.body?.autoApprove);
+        const forceReprocess = Boolean(req.body?.forceReprocess);
+        // Default skipProcessed to true unless caller explicitly requests forceReprocess or skipProcessed: false
+        const skipProcessed =
+          forceReprocess
+            ? false
+            : typeof req.body?.skipProcessed === 'boolean'
+            ? req.body.skipProcessed
+            : true;
         const overrideClasses = Array.isArray(req.body?.classes)
           ? (req.body.classes as ProjectClassDef[])
           : proj.classes;
@@ -1372,14 +1380,51 @@ async function startServer() {
         let targetImages = await db
           .select()
           .from(images)
-          .where(eq(images.projectId, proj.id));
+          .where(eq(images.projectId, proj.id))
+          .orderBy(asc(images.createdAt), asc(images.id));
 
         if (requestedImageIds.length > 0) {
-          targetImages = targetImages.filter((i) => requestedImageIds.includes(i.id));
+          const reqSet = new Set(requestedImageIds);
+          targetImages = targetImages.filter((i) => reqSet.has(i.id));
         }
 
         if (targetImages.length === 0) {
           res.status(400).json({ error: 'No images found to auto-label.' });
+          return;
+        }
+
+        const skippedIds: string[] = [];
+        if (skipProcessed) {
+          const targetIds = targetImages.map((i) => i.id);
+          const existingAnns = await db
+            .select({ imageId: annotations.imageId })
+            .from(annotations)
+            .where(
+              and(
+                eq(annotations.projectId, proj.id),
+                inArray(annotations.imageId, targetIds)
+              )
+            );
+          const annotatedSet = new Set(existingAnns.map((a) => a.imageId));
+          targetImages = targetImages.filter((img) => {
+            const alreadyProcessed =
+              img.status !== 'unannotated' || annotatedSet.has(img.id);
+            if (alreadyProcessed) {
+              skippedIds.push(img.id);
+              return false;
+            }
+            return true;
+          });
+        }
+
+        if (targetImages.length === 0) {
+          res.json({
+            ok: true,
+            skipped: skippedIds.length,
+            skippedIds,
+            results: [],
+            message: 'All selected images are already processed.',
+          });
           return;
         }
 
@@ -1436,7 +1481,7 @@ async function startServer() {
         for (const { row: img } of loadedImages) {
           const detections = outputById.get(img.id) || [];
 
-          // Replace previous autodistill annotations on this image
+          // Replace previous annotations only when re-processing is allowed or image has none
           await db
             .delete(annotations)
             .where(eq(annotations.imageId, img.id));
@@ -1475,7 +1520,13 @@ async function startServer() {
           });
         }
 
-        res.json({ ok: true, engine: engineUsed, results });
+        res.json({
+          ok: true,
+          engine: engineUsed,
+          skipped: skippedIds.length,
+          skippedIds,
+          results,
+        });
       } catch (err) {
         console.error('Autodistill batch error:', err);
         res.status(500).json({
@@ -1729,7 +1780,7 @@ async function startServer() {
         }
 
         const status = String(req.body?.status || '');
-        if (!['todo', 'approved', 'rejected'].includes(status)) {
+        if (!['unannotated', 'todo', 'approved', 'rejected'].includes(status)) {
           res.status(400).json({ error: 'Invalid status' });
           return;
         }
@@ -1754,6 +1805,133 @@ async function startServer() {
       } catch (err) {
         console.error('Bulk status error:', err);
         res.status(500).json({ error: 'Bulk update failed' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/projects/:projectId/images/bulk-delete',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const deleteAll = Boolean(req.body?.deleteAll);
+        const ids: string[] = Array.isArray(req.body?.imageIds)
+          ? req.body.imageIds.filter((id: string) => isValidUuid(id))
+          : [];
+
+        if (!deleteAll && ids.length === 0) {
+          res.status(400).json({ error: 'Select at least one image to delete' });
+          return;
+        }
+
+        const toDelete = deleteAll
+          ? await db
+              .select()
+              .from(images)
+              .where(eq(images.projectId, proj.id))
+          : await db
+              .select()
+              .from(images)
+              .where(and(eq(images.projectId, proj.id), inArray(images.id, ids)));
+
+        // Remove storage files in small parallel batches; ignore already-missing objects
+        const STORAGE_BATCH = 6;
+        for (let i = 0; i < toDelete.length; i += STORAGE_BATCH) {
+          const slice = toDelete.slice(i, i + STORAGE_BATCH);
+          await Promise.all(
+            slice.map(async (img) => {
+              await deleteStorageObject(
+                img.storageKey,
+                img.storageBucket,
+                img.storageBackend
+              ).catch(() => {});
+              if (img.thumbnailKey) {
+                await deleteStorageObject(
+                  img.thumbnailKey,
+                  img.storageBucket,
+                  img.storageBackend
+                ).catch(() => {});
+              }
+            })
+          );
+        }
+
+        if (toDelete.length > 0) {
+          const deleteIds = toDelete.map((img) => img.id);
+          await db
+            .delete(images)
+            .where(and(eq(images.projectId, proj.id), inArray(images.id, deleteIds)));
+        }
+
+        res.json({ ok: true, deleted: toDelete.length });
+      } catch (err) {
+        console.error('Bulk delete images error:', err);
+        res.status(500).json({ error: 'Failed to delete images' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/projects/:projectId/images/bulk-clear-annotations',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const proj = await verifyProjectOwnership(
+          String(req.params.projectId),
+          req.user!.id
+        );
+        if (!proj) {
+          res.status(404).json({ error: 'Project not found' });
+          return;
+        }
+
+        const clearAll = Boolean(req.body?.clearAll);
+        const ids: string[] = Array.isArray(req.body?.imageIds)
+          ? req.body.imageIds.filter((id: string) => isValidUuid(id))
+          : [];
+
+        if (!clearAll && ids.length === 0) {
+          res.status(400).json({ error: 'Select at least one image to reset' });
+          return;
+        }
+
+        if (clearAll) {
+          await db
+            .delete(annotations)
+            .where(eq(annotations.projectId, proj.id));
+          const updated = await db
+            .update(images)
+            .set({ status: 'unannotated', labeledBy: 'manual' })
+            .where(eq(images.projectId, proj.id))
+            .returning({ id: images.id });
+          res.json({ ok: true, reset: updated.length });
+          return;
+        }
+
+        await db
+          .delete(annotations)
+          .where(
+            and(eq(annotations.projectId, proj.id), inArray(annotations.imageId, ids))
+          );
+        const updated = await db
+          .update(images)
+          .set({ status: 'unannotated', labeledBy: 'manual' })
+          .where(and(eq(images.projectId, proj.id), inArray(images.id, ids)))
+          .returning({ id: images.id });
+
+        res.json({ ok: true, reset: updated.length });
+      } catch (err) {
+        console.error('Bulk clear annotations error:', err);
+        res.status(500).json({ error: 'Failed to clear annotations' });
       }
     }
   );
