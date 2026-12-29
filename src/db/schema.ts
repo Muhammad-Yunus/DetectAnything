@@ -240,7 +240,8 @@ export const trainingRuns = pgTable('da_training_runs', {
   targetModel: text('target_model').notNull(),
   baseModel: text('base_model').notNull(),
   taskType: text('task_type').notNull(),
-  status: text('status').notNull().default('queued'), // 'queued' | 'preprocessing' | 'augmenting' | 'training' | 'completed' | 'failed'
+  status: text('status').notNull().default('queued'), // 'queued' | 'preprocessing' | 'augmenting' | 'training' | 'completed' | 'failed' | 'terminated'
+  failureType: text('failure_type'), // 'error' | 'server_shutdown' | 'terminated' | null
   currentEpoch: integer('current_epoch').notNull().default(0),
   totalEpochs: integer('total_epochs').notNull().default(50),
   map50: real('map50').notNull().default(0),
@@ -250,6 +251,9 @@ export const trainingRuns = pgTable('da_training_runs', {
   classLoss: real('class_loss').notNull().default(0),
   objectLoss: real('object_loss').notNull().default(0),
   weightsKey: text('weights_key'),
+  checkpointKey: text('checkpoint_key'),
+  checkpointEpoch: integer('checkpoint_epoch').notNull().default(0),
+  logText: text('log_text').notNull().default(''),
   errorMessage: text('error_message'),
   startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
   completedAt: timestamp('completed_at', { withTimezone: true }),

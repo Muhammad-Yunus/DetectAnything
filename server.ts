@@ -76,6 +76,12 @@ import {
   exportProjectTrainedOnnx,
   buildDataYaml,
   runTrainedYoloInference,
+  recoverOrphanedTrainingRuns,
+  handleTrainingShutdown,
+  terminateTrainingRun,
+  resumeTrainingRun,
+  isTrainingRunActive,
+  hasLocalTrainingCheckpoint,
 } from './src/server/pipeline.ts';
 
 sharp.cache(false);
@@ -253,6 +259,7 @@ async function ensureTablesIfConnected(): Promise<void> {
       base_model text NOT NULL,
       task_type text NOT NULL,
       status text NOT NULL DEFAULT 'queued',
+      failure_type text,
       current_epoch integer NOT NULL DEFAULT 0,
       total_epochs integer NOT NULL DEFAULT 50,
       map50 real NOT NULL DEFAULT 0,
@@ -262,10 +269,17 @@ async function ensureTablesIfConnected(): Promise<void> {
       class_loss real NOT NULL DEFAULT 0,
       object_loss real NOT NULL DEFAULT 0,
       weights_key text,
+      checkpoint_key text,
+      checkpoint_epoch integer NOT NULL DEFAULT 0,
+      log_text text NOT NULL DEFAULT '',
       error_message text,
       started_at timestamptz NOT NULL DEFAULT now(),
       completed_at timestamptz
     );
+    ALTER TABLE da_training_runs ADD COLUMN IF NOT EXISTS failure_type text;
+    ALTER TABLE da_training_runs ADD COLUMN IF NOT EXISTS checkpoint_key text;
+    ALTER TABLE da_training_runs ADD COLUMN IF NOT EXISTS checkpoint_epoch integer NOT NULL DEFAULT 0;
+    ALTER TABLE da_training_runs ADD COLUMN IF NOT EXISTS log_text text NOT NULL DEFAULT '';
     CREATE TABLE IF NOT EXISTS da_training_epochs (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
       run_id uuid NOT NULL REFERENCES da_training_runs(id) ON DELETE CASCADE,
@@ -287,6 +301,9 @@ async function startServer() {
   if (dbStatus.ok) {
     await ensureTablesIfConnected().catch((err) =>
       console.warn('[DB] Schema ensure warning:', err instanceof Error ? err.message : err)
+    );
+    await recoverOrphanedTrainingRuns().catch((err) =>
+      console.warn('[Pipeline] Orphan recovery failed:', err instanceof Error ? err.message : err)
     );
     console.log('[DB] Connected to PostgreSQL via Drizzle ORM');
   } else {
@@ -2222,10 +2239,140 @@ async function startServer() {
           .where(eq(trainingEpochs.runId, run.id))
           .orderBy(asc(trainingEpochs.epoch));
 
-        res.json({ trainingRun: run, epochs });
+        const isActive = isTrainingRunActive(run.id);
+        const hasLocalCheckpoint = await hasLocalTrainingCheckpoint(run.id);
+        const canResume =
+          !isActive &&
+          run.status !== 'completed' &&
+          run.currentEpoch < run.totalEpochs &&
+          (Boolean(run.checkpointKey) || hasLocalCheckpoint || run.status === 'failed' || run.status === 'terminated');
+
+        res.json({
+          trainingRun: {
+            ...run,
+            isActive,
+            hasLocalCheckpoint,
+            canResume,
+          },
+          epochs,
+        });
       } catch (err) {
         console.error('Get training run error:', err);
         res.status(500).json({ error: 'Failed to load training report' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/training-runs/:runId/terminate',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const runId = String(req.params.runId);
+        if (!isValidUuid(runId)) {
+          res.status(400).json({ error: 'Invalid training run ID' });
+          return;
+        }
+        const [run] = await db
+          .select()
+          .from(trainingRuns)
+          .where(eq(trainingRuns.id, runId))
+          .limit(1);
+        if (!run) {
+          res.status(404).json({ error: 'Training run not found' });
+          return;
+        }
+        const proj = await verifyProjectOwnership(run.projectId, req.user!.id);
+        if (!proj) {
+          res.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+
+        const result = await terminateTrainingRun(run.id);
+        const [updated] = await db
+          .select()
+          .from(trainingRuns)
+          .where(eq(trainingRuns.id, run.id))
+          .limit(1);
+
+        res.json({
+          ...result,
+          trainingRun: updated
+            ? {
+                ...updated,
+                isActive: isTrainingRunActive(updated.id),
+                hasLocalCheckpoint: await hasLocalTrainingCheckpoint(updated.id),
+              }
+            : null,
+        });
+      } catch (err) {
+        console.error('Terminate training error:', err);
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to terminate training',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/training-runs/:runId/resume',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const runId = String(req.params.runId);
+        if (!isValidUuid(runId)) {
+          res.status(400).json({ error: 'Invalid training run ID' });
+          return;
+        }
+        const [run] = await db
+          .select()
+          .from(trainingRuns)
+          .where(eq(trainingRuns.id, runId))
+          .limit(1);
+        if (!run) {
+          res.status(404).json({ error: 'Training run not found' });
+          return;
+        }
+        const proj = await verifyProjectOwnership(run.projectId, req.user!.id);
+        if (!proj) {
+          res.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+        if (isTrainingRunActive(run.id)) {
+          res.status(409).json({ error: 'Training run is already active.' });
+          return;
+        }
+        if (run.status === 'completed') {
+          res.status(400).json({ error: 'Training run is already completed.' });
+          return;
+        }
+
+        await resumeTrainingRun({
+          projectId: run.projectId,
+          versionId: run.versionId,
+          runId: run.id,
+        });
+
+        const [updated] = await db
+          .select()
+          .from(trainingRuns)
+          .where(eq(trainingRuns.id, run.id))
+          .limit(1);
+
+        res.status(202).json({
+          ok: true,
+          trainingRun: updated
+            ? {
+                ...updated,
+                isActive: true,
+              }
+            : null,
+        });
+      } catch (err) {
+        console.error('Resume training error:', err);
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to resume training',
+        });
       }
     }
   );
@@ -2760,6 +2907,21 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[DetectAnything] Server running on http://0.0.0.0:${PORT}`);
   });
+
+  let shuttingDown = false;
+  const onShutdownSignal = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[DetectAnything] Received ${signal}, flushing active training runs...`);
+    void handleTrainingShutdown()
+      .catch(() => {})
+      .finally(() => {
+        httpServer.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 3000).unref();
+      });
+  };
+  process.once('SIGTERM', onShutdownSignal);
+  process.once('SIGINT', onShutdownSignal);
 }
 
 startServer().catch((err) => {

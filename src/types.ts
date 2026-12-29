@@ -124,7 +124,15 @@ export interface TrainingRun {
   targetModel: string;
   baseModel: string;
   taskType: string;
-  status: 'queued' | 'preprocessing' | 'augmenting' | 'training' | 'completed' | 'failed';
+  status:
+    | 'queued'
+    | 'preprocessing'
+    | 'augmenting'
+    | 'training'
+    | 'completed'
+    | 'failed'
+    | 'terminated';
+  failureType?: 'error' | 'server_shutdown' | 'terminated' | null;
   currentEpoch: number;
   totalEpochs: number;
   map50: number;
@@ -134,9 +142,15 @@ export interface TrainingRun {
   classLoss: number;
   objectLoss: number;
   weightsKey: string | null;
+  checkpointKey?: string | null;
+  checkpointEpoch?: number;
+  logText?: string;
   errorMessage: string | null;
   startedAt: string;
   completedAt: string | null;
+  isActive?: boolean;
+  hasLocalCheckpoint?: boolean;
+  canResume?: boolean;
 }
 
 export interface TrainingEpoch {

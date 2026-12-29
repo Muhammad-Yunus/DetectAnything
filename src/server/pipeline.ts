@@ -3,10 +3,10 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import readline from 'node:readline';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import sharp from 'sharp';
 import { ZipArchive, type Archiver } from 'archiver';
-import { eq, asc, desc } from 'drizzle-orm';
+import { eq, asc, desc, inArray } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   projects,
@@ -31,6 +31,432 @@ const WEIGHTS_CACHE_ROOT = path.resolve(os.tmpdir(), 'detectanything-weights-cac
 const TRAIN_WORKER_PATH = path.resolve(process.cwd(), 'python/train_yolo_worker.py');
 const INFER_WORKER_PATH = path.resolve(process.cwd(), 'python/yolo_infer_worker.py');
 const EXPORT_ONNX_WORKER_PATH = path.resolve(process.cwd(), 'python/export_onnx_worker.py');
+
+const MAX_LOG_CHARS = 160_000;
+const LOG_FLUSH_INTERVAL_MS = 1200;
+const CHECKPOINT_UPLOAD_INTERVAL_MS = 35_000;
+const ACTIVE_TRAINING_STATUSES = ['queued', 'preprocessing', 'augmenting', 'training'] as const;
+
+interface ActiveTrainingJob {
+  runId: string;
+  projectId: string;
+  versionId: string;
+  versionPrefix: string;
+  child?: ChildProcess;
+  cancelled: boolean;
+  cancelReason: 'terminated' | 'server_shutdown' | null;
+  logBuffer: string;
+  logDirty: boolean;
+  lastLogFlushAt: number;
+  lastCheckpointUploadAt: number;
+  lastCheckpointEpoch: number;
+  checkpointKey: string | null;
+  lastLocalWeightsPath: string | null;
+  bestLocalWeightsPath: string | null;
+  uploadChain: Promise<unknown>;
+  killTimer?: NodeJS.Timeout;
+}
+
+const activeTrainingJobs = new Map<string, ActiveTrainingJob>();
+
+class TrainingCancelledError extends Error {
+  reason: 'terminated' | 'server_shutdown';
+  constructor(reason: 'terminated' | 'server_shutdown') {
+    super(
+      reason === 'server_shutdown'
+        ? 'Training terhenti karena server shutdown atau restart saat proses berlangsung.'
+        : 'Training dihentikan oleh pengguna.'
+    );
+    this.name = 'TrainingCancelledError';
+    this.reason = reason;
+  }
+}
+
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '').replace(/\r/g, '\n');
+}
+
+function formatLogLine(message: string, level: 'info' | 'warn' | 'error' = 'info'): string {
+  const ts = new Date().toISOString().slice(11, 19);
+  const prefix = level === 'error' ? '[ERROR]' : level === 'warn' ? '[WARN]' : '[INFO]';
+  return `[${ts}] ${prefix} ${message}`;
+}
+
+function trimLogBuffer(text: string): string {
+  if (text.length <= MAX_LOG_CHARS) return text;
+  const sliced = text.slice(text.length - MAX_LOG_CHARS);
+  const nlIdx = sliced.indexOf('\n');
+  return `[...log lama dipangkas...]\n${nlIdx >= 0 ? sliced.slice(nlIdx + 1) : sliced}`;
+}
+
+async function flushJobLog(job: ActiveTrainingJob, force = false): Promise<void> {
+  if (!job.logDirty && !force) return;
+  const now = Date.now();
+  if (!force && now - job.lastLogFlushAt < LOG_FLUSH_INTERVAL_MS) return;
+  job.logDirty = false;
+  job.lastLogFlushAt = now;
+  const snapshot = job.logBuffer;
+  await db
+    .update(trainingRuns)
+    .set({ logText: snapshot })
+    .where(eq(trainingRuns.id, job.runId))
+    .catch(() => {});
+}
+
+function appendJobLog(
+  job: ActiveTrainingJob,
+  message: string,
+  level: 'info' | 'warn' | 'error' = 'info',
+  forceFlush = false
+): void {
+  const clean = stripAnsi(message).trimEnd();
+  if (!clean) return;
+  const formatted = clean
+    .split('\n')
+    .map((l) => l.trimEnd())
+    .filter((l) => l.length > 0)
+    .map((l) => formatLogLine(l, level))
+    .join('\n');
+  if (!formatted) return;
+  job.logBuffer = trimLogBuffer(job.logBuffer ? `${job.logBuffer}\n${formatted}` : formatted);
+  job.logDirty = true;
+  void flushJobLog(job, forceFlush);
+}
+
+async function appendDbLogLine(
+  runId: string,
+  message: string,
+  level: 'info' | 'warn' | 'error' = 'info'
+): Promise<string> {
+  const [row] = await db
+    .select({ logText: trainingRuns.logText })
+    .from(trainingRuns)
+    .where(eq(trainingRuns.id, runId))
+    .limit(1);
+  const line = formatLogLine(message, level);
+  const next = trimLogBuffer(row?.logText ? `${row.logText}\n${line}` : line);
+  await db
+    .update(trainingRuns)
+    .set({ logText: next })
+    .where(eq(trainingRuns.id, runId))
+    .catch(() => {});
+  return next;
+}
+
+export function getLocalCheckpointPath(runId: string): string {
+  return path.resolve(TRAIN_TEMP_ROOT, runId, 'runs', 'exp', 'weights', 'last.pt');
+}
+
+export function isTrainingRunActive(runId: string): boolean {
+  return activeTrainingJobs.has(runId);
+}
+
+export async function hasLocalTrainingCheckpoint(runId: string): Promise<boolean> {
+  try {
+    const stat = await fs.stat(getLocalCheckpointPath(runId));
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function uploadLocalCheckpointToStorage(params: {
+  runId: string;
+  projectId: string;
+  versionNumber: number;
+  epoch: number;
+  localPath: string;
+}): Promise<string | null> {
+  try {
+    const stat = await fs.stat(params.localPath);
+    if (!stat.isFile() || stat.size === 0) return null;
+    const buf = await fs.readFile(params.localPath);
+    const key = `projects/${params.projectId}/versions/v${params.versionNumber}/checkpoints/${params.runId}_last.pt`;
+    const stored = await putStorageObject(key, buf, 'application/octet-stream');
+    await db
+      .update(trainingRuns)
+      .set({
+        checkpointKey: stored.key,
+        ...(params.epoch > 0 ? { checkpointEpoch: params.epoch } : {}),
+      })
+      .where(eq(trainingRuns.id, params.runId));
+    return stored.key;
+  } catch (err) {
+    console.warn('[Pipeline] Checkpoint backup warning:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+export async function recoverOrphanedTrainingRuns(): Promise<number> {
+  try {
+    const orphans = await db
+      .select()
+      .from(trainingRuns)
+      .where(inArray(trainingRuns.status, [...ACTIVE_TRAINING_STATUSES]));
+
+    if (orphans.length === 0) return 0;
+
+    let recovered = 0;
+    for (const run of orphans) {
+      if (activeTrainingJobs.has(run.id)) continue;
+
+      let checkpointKey = run.checkpointKey || null;
+      const localLast = getLocalCheckpointPath(run.id);
+      let hasLocal = false;
+      try {
+        const st = await fs.stat(localLast);
+        hasLocal = st.isFile() && st.size > 0;
+      } catch {
+        hasLocal = false;
+      }
+
+      if (hasLocal) {
+        const [ver] = await db
+          .select({ versionNumber: datasetVersions.versionNumber })
+          .from(datasetVersions)
+          .where(eq(datasetVersions.id, run.versionId))
+          .limit(1);
+        if (ver) {
+          const uploaded = await uploadLocalCheckpointToStorage({
+            runId: run.id,
+            projectId: run.projectId,
+            versionNumber: ver.versionNumber,
+            epoch: run.currentEpoch || run.checkpointEpoch || 0,
+            localPath: localLast,
+          });
+          if (uploaded) checkpointKey = uploaded;
+        }
+      }
+
+      const reasonMsg = checkpointKey || hasLocal
+        ? 'Training terhenti karena server shutdown atau restart saat proses berlangsung. Checkpoint terakhir tersedia — Anda bisa menekan Resume Training.'
+        : 'Training terhenti karena server shutdown atau restart saat proses berlangsung (belum ada checkpoint tersimpan).';
+
+      const line = formatLogLine(
+        `Server shutdown/restart terdeteksi — proses training ${run.id.slice(0, 8)} dihentikan (epoch ${run.currentEpoch}/${run.totalEpochs}).${
+          checkpointKey || hasLocal ? ' Checkpoint last.pt diamankan untuk Resume.' : ''
+        }`,
+        'warn'
+      );
+      const nextLog = trimLogBuffer(run.logText ? `${run.logText}\n${line}` : line);
+
+      await db
+        .update(trainingRuns)
+        .set({
+          status: 'failed',
+          failureType: 'server_shutdown',
+          errorMessage: reasonMsg,
+          checkpointKey,
+          ...(run.currentEpoch > (run.checkpointEpoch || 0) && (checkpointKey || hasLocal)
+            ? { checkpointEpoch: run.currentEpoch }
+            : {}),
+          logText: nextLog,
+          completedAt: new Date(),
+        })
+        .where(eq(trainingRuns.id, run.id));
+
+      recovered++;
+    }
+
+    if (recovered > 0) {
+      console.log(`[Pipeline] Marked ${recovered} orphaned training run(s) as failed (server_shutdown).`);
+    }
+    return recovered;
+  } catch (err) {
+    console.warn('[Pipeline] Orphan recovery warning:', err instanceof Error ? err.message : err);
+    return 0;
+  }
+}
+
+export async function handleTrainingShutdown(): Promise<void> {
+  const jobs = Array.from(activeTrainingJobs.values());
+  if (jobs.length === 0) return;
+  console.log(`[Pipeline] Graceful shutdown: stopping ${jobs.length} active training job(s)...`);
+
+  await Promise.all(
+    jobs.map(async (job) => {
+      job.cancelled = true;
+      job.cancelReason = 'server_shutdown';
+      appendJobLog(job, 'Server menerima sinyal shutdown — menghentikan training dan menyimpan status...', 'warn', false);
+      if (job.child && !job.child.killed) {
+        try {
+          job.child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+      await flushJobLog(job, true);
+      await db
+        .update(trainingRuns)
+        .set({
+          status: 'failed',
+          failureType: 'server_shutdown',
+          errorMessage: 'Training terhenti karena server shutdown atau restart saat proses berlangsung.',
+          completedAt: new Date(),
+          logText: job.logBuffer,
+        })
+        .where(eq(trainingRuns.id, job.runId))
+        .catch(() => {});
+    })
+  );
+}
+
+export async function terminateTrainingRun(runId: string): Promise<{
+  ok: boolean;
+  wasActive: boolean;
+  checkpointSaved: boolean;
+}> {
+  const [run] = await db
+    .select()
+    .from(trainingRuns)
+    .where(eq(trainingRuns.id, runId))
+    .limit(1);
+  if (!run) {
+    throw new Error('Training run not found');
+  }
+
+  const job = activeTrainingJobs.get(runId);
+  const wasActive = Boolean(job);
+
+  if (job) {
+    job.cancelled = true;
+    job.cancelReason = 'terminated';
+    appendJobLog(job, 'Permintaan Terminate Training diterima — menghentikan proses worker...', 'warn', true);
+
+    if (job.child && !job.child.killed && job.child.exitCode === null) {
+      const child = job.child;
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        child.once('close', done);
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          done();
+          return;
+        }
+        const timer = setTimeout(() => {
+          try {
+            if (child.exitCode === null) child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          done();
+        }, 4500);
+      });
+    }
+    await job.uploadChain.catch(() => {});
+  }
+
+  let checkpointSaved = Boolean(run.checkpointKey || job?.checkpointKey);
+  const localLast = job?.lastLocalWeightsPath || getLocalCheckpointPath(runId);
+  try {
+    const st = await fs.stat(localLast);
+    if (st.isFile() && st.size > 0) {
+      const [ver] = await db
+        .select({ versionNumber: datasetVersions.versionNumber })
+        .from(datasetVersions)
+        .where(eq(datasetVersions.id, run.versionId))
+        .limit(1);
+      if (ver) {
+        const uploaded = await uploadLocalCheckpointToStorage({
+          runId,
+          projectId: run.projectId,
+          versionNumber: ver.versionNumber,
+          epoch: job?.lastCheckpointEpoch || run.currentEpoch || run.checkpointEpoch || 0,
+          localPath: localLast,
+        });
+        if (uploaded) checkpointSaved = true;
+      }
+    }
+  } catch {
+    // No local checkpoint yet
+  }
+
+  if (job) {
+    appendJobLog(
+      job,
+      checkpointSaved
+        ? 'Training dihentikan oleh pengguna. Checkpoint terakhir tersimpan dan dapat di-Resume.'
+        : 'Training dihentikan oleh pengguna.',
+      'warn',
+      true
+    );
+    await flushJobLog(job, true);
+  } else {
+    await appendDbLogLine(
+      runId,
+      wasActive
+        ? 'Training dihentikan oleh pengguna.'
+        : 'Training ditandai terminated (proses worker sudah tidak aktif di server).',
+      'warn'
+    );
+  }
+
+  await db
+    .update(trainingRuns)
+    .set({
+      status: 'terminated',
+      failureType: 'terminated',
+      errorMessage: wasActive
+        ? checkpointSaved
+          ? 'Training dihentikan oleh pengguna. Checkpoint tersedia untuk dilanjutkan (Resume).'
+          : 'Training dihentikan oleh pengguna.'
+        : 'Training dihentikan (proses worker tidak aktif / server sempat restart).',
+      completedAt: new Date(),
+    })
+    .where(eq(trainingRuns.id, runId));
+
+  return { ok: true, wasActive, checkpointSaved };
+}
+
+export async function resumeTrainingRun(params: {
+  projectId: string;
+  versionId: string;
+  runId: string;
+}): Promise<void> {
+  if (activeTrainingJobs.has(params.runId)) {
+    throw new Error('Training run is already active.');
+  }
+  const [run] = await db
+    .select()
+    .from(trainingRuns)
+    .where(eq(trainingRuns.id, params.runId))
+    .limit(1);
+  if (!run) throw new Error('Training run not found');
+  if (run.status === 'completed') {
+    throw new Error('Training run is already completed.');
+  }
+
+  await db
+    .update(trainingRuns)
+    .set({
+      status: 'queued',
+      failureType: null,
+      errorMessage: null,
+      completedAt: null,
+    })
+    .where(eq(trainingRuns.id, params.runId));
+
+  await appendDbLogLine(
+    params.runId,
+    `Memulai Resume Training untuk target ${run.totalEpochs} epoch (epoch terakhir: ${run.currentEpoch})...`,
+    'info'
+  );
+
+  void runSmartTrainingPipeline({
+    projectId: params.projectId,
+    versionId: params.versionId,
+    runId: params.runId,
+    resumeFromCheckpoint: true,
+  });
+}
 
 const PREPROCESSING_VALID_IDS = new Set<PreprocessingStepId>([
   'auto-orient',
@@ -662,10 +1088,19 @@ async function runRealYoloTraining(params: {
   totalEpochs: number;
   runsDir: string;
   runId: string;
+  projectId: string;
+  versionNumber: number;
+  job: ActiveTrainingJob;
   mosaic?: number;
   imgsz?: number;
   batch?: number;
-}): Promise<{ bestWeightsPath: string }> {
+  resumeWeightsPath?: string;
+  startEpoch?: number;
+}): Promise<{
+  bestWeightsPath: string;
+  lastWeightsPath: string;
+  terminated: boolean;
+}> {
   const {
     pythonBin,
     dataYamlPath,
@@ -674,53 +1109,75 @@ async function runRealYoloTraining(params: {
     totalEpochs,
     runsDir,
     runId,
+    projectId,
+    versionNumber,
+    job,
     mosaic = 1.0,
     imgsz = 640,
     batch = 0,
+    resumeWeightsPath,
+    startEpoch = 0,
   } = params;
 
+  const args = [
+    TRAIN_WORKER_PATH,
+    '--data',
+    dataYamlPath,
+    '--model',
+    targetModel,
+    '--task',
+    taskType,
+    '--epochs',
+    String(totalEpochs),
+    '--project',
+    runsDir,
+    '--name',
+    'exp',
+    '--mosaic',
+    String(mosaic),
+    '--imgsz',
+    String(imgsz),
+    '--batch',
+    String(batch),
+    '--checkpoint-interval',
+    '1',
+  ];
+  if (resumeWeightsPath) {
+    args.push('--resume-weights', resumeWeightsPath, '--start-epoch', String(startEpoch));
+  }
+
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      pythonBin,
-      [
-        TRAIN_WORKER_PATH,
-        '--data',
-        dataYamlPath,
-        '--model',
-        targetModel,
-        '--task',
-        taskType,
-        '--epochs',
-        String(totalEpochs),
-        '--project',
-        runsDir,
-        '--name',
-        'exp',
-        '--mosaic',
-        String(mosaic),
-        '--imgsz',
-        String(imgsz),
-        '--batch',
-        String(batch),
-      ],
-      {
-        cwd: process.cwd(),
-        shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          PYTHONUNBUFFERED: '1',
-        },
-        windowsHide: true,
-      }
-    );
+    const child = spawn(pythonBin, args, {
+      cwd: process.cwd(),
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        PYTHONUNBUFFERED: '1',
+      },
+      windowsHide: true,
+    });
+    job.child = child;
 
     let stderrBuf = '';
     let bestWeightsPath = '';
+    let lastWeightsPath = '';
+    let workerReportedTerminated = false;
     let dbWriteChain: Promise<unknown> = Promise.resolve();
 
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderrBuf = (stderrBuf + chunk.toString('utf-8')).slice(-4000);
+    const stderrRl = readline.createInterface({ input: child.stderr });
+    stderrRl.on('line', (line: string) => {
+      const cleaned = stripAnsi(line).trim();
+      if (!cleaned) return;
+      stderrBuf = (stderrBuf + cleaned + '\n').slice(-4000);
+      // Filter noisy tqdm progress carriage frames while preserving meaningful lines
+      const looksLikeError = /error|exception|traceback|failed|oom|cuda out of memory/i.test(cleaned);
+      const looksLikeWarn = /warning|warn/i.test(cleaned);
+      appendJobLog(
+        job,
+        cleaned,
+        looksLikeError ? 'error' : looksLikeWarn ? 'warn' : 'info'
+      );
     });
 
     const rl = readline.createInterface({ input: child.stdout });
@@ -730,6 +1187,14 @@ async function runRealYoloTraining(params: {
       try {
         const ev = JSON.parse(trimmed) as {
           event?: string;
+          level?: 'info' | 'warn' | 'error';
+          message?: string;
+          weightsName?: string;
+          device?: string;
+          batch?: number;
+          imgsz?: number;
+          amp?: boolean;
+          resumeMode?: string;
           epoch?: number;
           map50?: number;
           precision?: number;
@@ -747,9 +1212,56 @@ async function runRealYoloTraining(params: {
             objectLoss: number;
           }>;
           bestWeightsPath?: string;
+          lastWeightsPath?: string;
         };
 
-        if (ev.event === 'epoch' && typeof ev.epoch === 'number') {
+        if (ev.event === 'start') {
+          appendJobLog(
+            job,
+            `YOLO worker dimulai — model: ${ev.weightsName || targetModel} | device: ${ev.device} | batch: ${ev.batch} | imgsz: ${ev.imgsz} | amp: ${ev.amp} | mode: ${ev.resumeMode || 'fresh'}`,
+            'info',
+            true
+          );
+        } else if (ev.event === 'log' && ev.message) {
+          appendJobLog(job, ev.message, ev.level || 'info');
+        } else if (ev.event === 'checkpoint') {
+          if (ev.lastWeightsPath) job.lastLocalWeightsPath = ev.lastWeightsPath;
+          if (ev.bestWeightsPath) job.bestLocalWeightsPath = ev.bestWeightsPath;
+          if (typeof ev.epoch === 'number' && ev.epoch > 0) {
+            job.lastCheckpointEpoch = ev.epoch;
+          }
+          const now = Date.now();
+          const shouldUpload =
+            Boolean(ev.lastWeightsPath) &&
+            (ev.epoch === 1 ||
+              ev.epoch === -1 ||
+              job.cancelled ||
+              now - job.lastCheckpointUploadAt >= CHECKPOINT_UPLOAD_INTERVAL_MS);
+          if (shouldUpload && ev.lastWeightsPath) {
+            job.lastCheckpointUploadAt = now;
+            const localPath = ev.lastWeightsPath;
+            const epVal = typeof ev.epoch === 'number' && ev.epoch > 0 ? ev.epoch : job.lastCheckpointEpoch;
+            job.uploadChain = job.uploadChain
+              .then(async () => {
+                const uploadedKey = await uploadLocalCheckpointToStorage({
+                  runId,
+                  projectId,
+                  versionNumber,
+                  epoch: epVal,
+                  localPath,
+                });
+                if (uploadedKey) {
+                  job.checkpointKey = uploadedKey;
+                  appendJobLog(
+                    job,
+                    `Checkpoint last.pt diamankan ke storage (epoch ${epVal}).`,
+                    'info'
+                  );
+                }
+              })
+              .catch(() => {});
+          }
+        } else if (ev.event === 'epoch' && typeof ev.epoch === 'number') {
           const ep = ev.epoch;
           const map50 = Number(ev.map50 ?? 0);
           const precision = Number(ev.precision ?? 0);
@@ -794,22 +1306,30 @@ async function runRealYoloTraining(params: {
                 .select()
                 .from(trainingEpochs)
                 .where(eq(trainingEpochs.runId, runId));
-              const hasRealData = existing.some(
-                (r) => r.map50 > 0 || r.boxLoss > 0 || r.classLoss > 0
-              );
-              if (existing.length < summaryRows.length || !hasRealData) {
-                await db.delete(trainingEpochs).where(eq(trainingEpochs.runId, runId));
-                for (const row of summaryRows) {
-                  await db.insert(trainingEpochs).values({
-                    runId,
-                    epoch: Number(row.epoch),
-                    map50: Number(row.map50 ?? 0),
-                    precision: Number(row.precision ?? 0),
-                    recall: Number(row.recall ?? 0),
-                    boxLoss: Number(row.boxLoss ?? 0),
-                    classLoss: Number(row.classLoss ?? 0),
-                    objectLoss: Number(row.objectLoss ?? 0),
-                  });
+              const byEpoch = new Map<number, (typeof existing)[number]>();
+              for (const row of existing) byEpoch.set(row.epoch, row);
+              for (const row of summaryRows) {
+                const epNum = Number(row.epoch);
+                const prev = byEpoch.get(epNum);
+                const nextRow = {
+                  map50: Number(row.map50 ?? 0),
+                  precision: Number(row.precision ?? 0),
+                  recall: Number(row.recall ?? 0),
+                  boxLoss: Number(row.boxLoss ?? 0),
+                  classLoss: Number(row.classLoss ?? 0),
+                  objectLoss: Number(row.objectLoss ?? 0),
+                };
+                if (!prev) {
+                  await db.insert(trainingEpochs).values({ runId, epoch: epNum, ...nextRow });
+                } else if (
+                  nextRow.map50 > 0 ||
+                  nextRow.boxLoss > 0 ||
+                  nextRow.classLoss > 0
+                ) {
+                  await db
+                    .update(trainingEpochs)
+                    .set(nextRow)
+                    .where(eq(trainingEpochs.id, prev.id));
                 }
               }
               const last = summaryRows[summaryRows.length - 1];
@@ -831,22 +1351,43 @@ async function runRealYoloTraining(params: {
             .catch((err) => {
               console.warn('[Pipeline] Summary epochs DB sync warning:', err);
             });
-        } else if (ev.event === 'done' && ev.bestWeightsPath) {
-          bestWeightsPath = ev.bestWeightsPath;
+        } else if (ev.event === 'terminated') {
+          workerReportedTerminated = true;
+          if (ev.bestWeightsPath) bestWeightsPath = ev.bestWeightsPath;
+          if (ev.lastWeightsPath) lastWeightsPath = ev.lastWeightsPath;
+        } else if (ev.event === 'done') {
+          if (ev.bestWeightsPath) bestWeightsPath = ev.bestWeightsPath;
+          if (ev.lastWeightsPath) lastWeightsPath = ev.lastWeightsPath;
         }
       } catch {
-        // Ignore non-JSON lines
+        appendJobLog(job, trimmed, 'info');
       }
     });
 
     child.on('error', (err) => {
       rl.close();
+      stderrRl.close();
+      job.child = undefined;
       reject(err);
     });
 
     child.on('close', async (code) => {
       rl.close();
+      stderrRl.close();
+      job.child = undefined;
       await dbWriteChain;
+      await job.uploadChain.catch(() => {});
+      await flushJobLog(job, true);
+
+      if (job.cancelled || workerReportedTerminated) {
+        resolve({
+          bestWeightsPath,
+          lastWeightsPath: lastWeightsPath || job.lastLocalWeightsPath || '',
+          terminated: true,
+        });
+        return;
+      }
+
       if (code !== 0) {
         reject(
           new Error(
@@ -855,7 +1396,7 @@ async function runRealYoloTraining(params: {
         );
         return;
       }
-      resolve({ bestWeightsPath });
+      resolve({ bestWeightsPath, lastWeightsPath, terminated: false });
     });
   });
 }
@@ -866,9 +1407,37 @@ export async function runSmartTrainingPipeline(params: {
   runId: string;
   imgsz?: number;
   batchSize?: number;
+  resumeFromCheckpoint?: boolean;
 }): Promise<void> {
-  const { projectId, versionId, runId } = params;
+  const { projectId, versionId, runId, resumeFromCheckpoint = false } = params;
   const localJobDir = path.resolve(TRAIN_TEMP_ROOT, runId);
+
+  const job: ActiveTrainingJob = {
+    runId,
+    projectId,
+    versionId,
+    versionPrefix: '',
+    cancelled: false,
+    cancelReason: null,
+    logBuffer: '',
+    logDirty: false,
+    lastLogFlushAt: 0,
+    lastCheckpointUploadAt: 0,
+    lastCheckpointEpoch: 0,
+    checkpointKey: null,
+    lastLocalWeightsPath: null,
+    bestLocalWeightsPath: null,
+    uploadChain: Promise.resolve(),
+  };
+  activeTrainingJobs.set(runId, job);
+
+  const throwIfCancelled = () => {
+    if (job.cancelled) {
+      throw new TrainingCancelledError(job.cancelReason || 'terminated');
+    }
+  };
+
+  let keepLocalCheckpointsOnExit = false;
 
   try {
     const [project] = await db
@@ -889,6 +1458,20 @@ export async function runSmartTrainingPipeline(params: {
 
     if (!project || !version || !run) return;
 
+    job.versionPrefix = `projects/${projectId}/versions/v${version.versionNumber}`;
+    job.logBuffer = run.logText || '';
+    job.checkpointKey = run.checkpointKey || null;
+    job.lastCheckpointEpoch = run.checkpointEpoch || 0;
+
+    appendJobLog(
+      job,
+      resumeFromCheckpoint
+        ? `Melanjutkan training v${version.versionNumber} (${run.targetModel}, target ${run.totalEpochs} epoch)...`
+        : `Memulai training v${version.versionNumber} (${run.targetModel}, ${run.totalEpochs} epoch)...`,
+      'info',
+      true
+    );
+
     const projectImages = await db
       .select()
       .from(images)
@@ -899,10 +1482,19 @@ export async function runSmartTrainingPipeline(params: {
       .from(annotations)
       .where(eq(annotations.projectId, projectId));
 
+    throwIfCancelled();
+
     await db
       .update(trainingRuns)
-      .set({ status: 'preprocessing' })
+      .set({ status: 'preprocessing', failureType: null, errorMessage: null })
       .where(eq(trainingRuns.id, runId));
+
+    appendJobLog(
+      job,
+      `Phase 1/3 Preprocessing: memproses ${usableImages.length} gambar dan ${projectAnnotations.length} anotasi...`,
+      'info',
+      true
+    );
 
     const datasetRoot = path.resolve(localJobDir, 'dataset');
     const runsRoot = path.resolve(localJobDir, 'runs');
@@ -1280,6 +1872,7 @@ export async function runSmartTrainingPipeline(params: {
     };
 
     for (const img of usableImages) {
+      throwIfCancelled();
       try {
         let baseAnns = annsByImage.get(img.id) || [];
 
@@ -1420,10 +2013,17 @@ export async function runSmartTrainingPipeline(params: {
     }
 
     // Phase 2: Augmenting Training Split
+    throwIfCancelled();
     await db
       .update(trainingRuns)
       .set({ status: 'augmenting' })
       .where(eq(trainingRuns.id, runId));
+    appendJobLog(
+      job,
+      `Phase 2/3 Augmenting: ${preparedTrainSamples.length} sampel train siap diaugmentasi...`,
+      'info',
+      true
+    );
 
     const enabledAugs = augConfigs.filter((a) => a.enabled !== false);
     const trainBaseCount = Math.max(1, preparedTrainSamples.length);
@@ -1444,6 +2044,7 @@ export async function runSmartTrainingPipeline(params: {
 
     if (neededAugVariants > 0 && enabledAugs.length > 0 && preparedTrainSamples.length > 0) {
       for (let idxSample = 0; idxSample < preparedTrainSamples.length; idxSample++) {
+        throwIfCancelled();
         const sample = preparedTrainSamples[idxSample];
         type AugBuilder = {
           suffix: string;
@@ -1945,13 +2546,76 @@ export async function runSmartTrainingPipeline(params: {
     await sleep(300);
 
     // Phase 3: Target YOLO Training Epochs
+    throwIfCancelled();
     await db
       .update(trainingRuns)
       .set({ status: 'training' })
       .where(eq(trainingRuns.id, runId));
 
     const totalEpochs = run.totalEpochs;
-    await db.delete(trainingEpochs).where(eq(trainingEpochs.runId, runId));
+    let resumeWeightsPath: string | undefined;
+    let startEpoch = 0;
+
+    if (resumeFromCheckpoint) {
+      const localLast = getLocalCheckpointPath(runId);
+      try {
+        const st = await fs.stat(localLast);
+        if (st.isFile() && st.size > 0) {
+          resumeWeightsPath = localLast;
+          startEpoch = run.checkpointEpoch || run.currentEpoch || 0;
+          appendJobLog(
+            job,
+            `Ditemukan checkpoint lokal last.pt (epoch ${startEpoch}). Melanjutkan training...`,
+            'info',
+            true
+          );
+        }
+      } catch {
+        // Fallback to RustFS backup checkpoint
+      }
+
+      if (!resumeWeightsPath && run.checkpointKey) {
+        try {
+          appendJobLog(
+            job,
+            `Mengunduh checkpoint backup dari storage (${run.checkpointKey})...`,
+            'info',
+            true
+          );
+          const ckptBuf = await getStorageObject(run.checkpointKey);
+          const restorePath = path.resolve(localJobDir, 'resume_source_last.pt');
+          await fs.mkdir(path.dirname(restorePath), { recursive: true });
+          await fs.writeFile(restorePath, ckptBuf);
+          resumeWeightsPath = restorePath;
+          startEpoch = run.checkpointEpoch || run.currentEpoch || 0;
+          appendJobLog(
+            job,
+            `Checkpoint berhasil diunduh (${Math.round(ckptBuf.length / 1024)} KB). Melanjutkan dari epoch ${startEpoch}.`,
+            'info',
+            true
+          );
+        } catch (dlErr) {
+          appendJobLog(
+            job,
+            `Gagal mengunduh checkpoint (${dlErr instanceof Error ? dlErr.message : String(dlErr)}). Memulai ulang dari epoch 1.`,
+            'warn',
+            true
+          );
+        }
+      }
+
+      if (!resumeWeightsPath) {
+        appendJobLog(
+          job,
+          'Tidak ada checkpoint last.pt tersedia — memulai training ulang dari epoch 1.',
+          'warn',
+          true
+        );
+        await db.delete(trainingEpochs).where(eq(trainingEpochs.runId, runId));
+      }
+    } else {
+      await db.delete(trainingEpochs).where(eq(trainingEpochs.runId, runId));
+    }
 
     const mosaicAug = enabledAugs.find((a) => a.id === 'mosaic');
     const mosaicWeight = mosaicAug
@@ -1961,7 +2625,13 @@ export async function runSmartTrainingPipeline(params: {
 
     const hw = await detectHardwareCapabilities();
     if (hw.yoloTrainReady && hw.pythonBin) {
-      const { bestWeightsPath } = await runRealYoloTraining({
+      appendJobLog(
+        job,
+        `Phase 3/3 Training: menjalankan Ultralytics YOLO (${run.targetModel}, ${hw.device.toUpperCase()}) untuk ${totalEpochs} epoch...`,
+        'info',
+        true
+      );
+      const { bestWeightsPath, lastWeightsPath, terminated } = await runRealYoloTraining({
         pythonBin: hw.pythonBin,
         dataYamlPath: localDataYaml,
         targetModel: run.targetModel,
@@ -1969,10 +2639,29 @@ export async function runSmartTrainingPipeline(params: {
         totalEpochs,
         runsDir: runsRoot,
         runId,
+        projectId,
+        versionNumber: version.versionNumber,
+        job,
         mosaic: mosaicWeight,
         imgsz: effectiveImgsz,
         batch: params.batchSize || 0,
+        resumeWeightsPath,
+        startEpoch,
       });
+
+      if (terminated || job.cancelled) {
+        keepLocalCheckpointsOnExit = true;
+        if (lastWeightsPath) {
+          await uploadLocalCheckpointToStorage({
+            runId,
+            projectId,
+            versionNumber: version.versionNumber,
+            epoch: job.lastCheckpointEpoch || run.currentEpoch || 0,
+            localPath: lastWeightsPath,
+          });
+        }
+        throw new TrainingCancelledError(job.cancelReason || 'terminated');
+      }
 
       let weightsKey: string | null = null;
       if (bestWeightsPath) {
@@ -1983,6 +2672,7 @@ export async function runSmartTrainingPipeline(params: {
           'application/octet-stream'
         );
         weightsKey = storedPt.key;
+        appendJobLog(job, `Model terbaik disimpan ke storage: ${weightsKey}`, 'info', true);
       }
 
       const syncedEpochs = await db
@@ -1992,10 +2682,20 @@ export async function runSmartTrainingPipeline(params: {
         .orderBy(asc(trainingEpochs.epoch));
       const finalEpoch = syncedEpochs[syncedEpochs.length - 1];
 
+      appendJobLog(
+        job,
+        `Training selesai! Epoch: ${finalEpoch?.epoch || totalEpochs}/${totalEpochs} | mAP@50: ${((finalEpoch?.map50 ?? run.map50) * 100).toFixed(1)}%`,
+        'info',
+        true
+      );
+      await flushJobLog(job, true);
+
       await db
         .update(trainingRuns)
         .set({
           status: 'completed',
+          failureType: null,
+          errorMessage: null,
           currentEpoch: finalEpoch?.epoch || totalEpochs,
           map50: finalEpoch?.map50 ?? run.map50,
           precision: finalEpoch?.precision ?? run.precision,
@@ -2004,12 +2704,20 @@ export async function runSmartTrainingPipeline(params: {
           classLoss: finalEpoch?.classLoss ?? run.classLoss,
           objectLoss: finalEpoch?.objectLoss ?? run.objectLoss,
           weightsKey,
+          logText: job.logBuffer,
           completedAt: new Date(),
         })
         .where(eq(trainingRuns.id, runId));
 
       return;
     }
+
+    appendJobLog(
+      job,
+      'Phase 3/3 Training: GPU/Ultralytics tidak terdeteksi — menjalankan mode simulasi CPU preview.',
+      'warn',
+      true
+    );
 
     // CPU-only fallback when no CUDA/MPS Ultralytics Python runtime is installed
     const annDensity = Math.min(1, projectAnnotations.length / Math.max(1, usableImages.length * 2));
@@ -2034,7 +2742,9 @@ export async function runSmartTrainingPipeline(params: {
     const pseudoNoise = (step: number, offset: number) =>
       Math.sin(seed + step * 1.7 + offset) * 0.5 + Math.cos(step * 0.9 + offset) * 0.5;
 
-    for (let epoch = 1; epoch <= totalEpochs; epoch++) {
+    const startSimEpoch = resumeFromCheckpoint && startEpoch > 0 && startEpoch < totalEpochs ? startEpoch + 1 : 1;
+    for (let epoch = startSimEpoch; epoch <= totalEpochs; epoch++) {
+      throwIfCancelled();
       const progress = epoch / totalEpochs;
       const curve = 1 - Math.exp(-5.5 * progress);
       const jitter = pseudoNoise(epoch, 1) * (0.028 * (1 - progress * 0.8));
@@ -2085,11 +2795,17 @@ export async function runSmartTrainingPipeline(params: {
         objectLoss,
       });
 
+      appendJobLog(
+        job,
+        `[CPU Preview] Epoch ${epoch}/${totalEpochs} — mAP@50: ${map50.toFixed(4)} | P: ${precision.toFixed(4)} | R: ${recall.toFixed(4)} | box: ${boxLoss.toFixed(4)}`
+      );
+
       if (epoch % 2 === 0 || epoch === totalEpochs) {
         await db
           .update(trainingRuns)
           .set({
             currentEpoch: epoch,
+            checkpointEpoch: epoch,
             map50,
             precision,
             recall,
@@ -2131,26 +2847,89 @@ export async function runSmartTrainingPipeline(params: {
       'application/json'
     );
 
+    appendJobLog(job, `CPU preview training selesai (${totalEpochs} epoch).`, 'info', true);
+    await flushJobLog(job, true);
+
     await db
       .update(trainingRuns)
       .set({
         status: 'completed',
+        failureType: null,
+        errorMessage: null,
         currentEpoch: totalEpochs,
         weightsKey: weightsStored.key,
+        logText: job.logBuffer,
         completedAt: new Date(),
       })
       .where(eq(trainingRuns.id, runId));
   } catch (err) {
+    if (err instanceof TrainingCancelledError) {
+      keepLocalCheckpointsOnExit = true;
+      const isShutdown = err.reason === 'server_shutdown';
+      appendJobLog(job, err.message, 'warn', true);
+      await flushJobLog(job, true);
+      await db
+        .update(trainingRuns)
+        .set({
+          status: isShutdown ? 'failed' : 'terminated',
+          failureType: err.reason,
+          errorMessage: err.message,
+          logText: job.logBuffer,
+          completedAt: new Date(),
+        })
+        .where(eq(trainingRuns.id, runId));
+      return;
+    }
+
+    const errMsg = err instanceof Error ? err.message : 'Training pipeline failed';
     console.error('[Pipeline] Training error:', err);
+    appendJobLog(job, `Training gagal (error): ${errMsg}`, 'error', true);
+    await flushJobLog(job, true);
+
+    // Best-effort backup of last.pt on unexpected error so user can still resume
+    const localLast = job.lastLocalWeightsPath || getLocalCheckpointPath(runId);
+    try {
+      const st = await fs.stat(localLast);
+      if (st.isFile() && st.size > 0) {
+        const [ver] = await db
+          .select({ versionNumber: datasetVersions.versionNumber })
+          .from(datasetVersions)
+          .where(eq(datasetVersions.id, versionId))
+          .limit(1);
+        if (ver) {
+          await uploadLocalCheckpointToStorage({
+            runId,
+            projectId,
+            versionNumber: ver.versionNumber,
+            epoch: job.lastCheckpointEpoch || 0,
+            localPath: localLast,
+          });
+          keepLocalCheckpointsOnExit = true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+
     await db
       .update(trainingRuns)
       .set({
         status: 'failed',
-        errorMessage: err instanceof Error ? err.message : 'Training pipeline failed',
+        failureType: 'error',
+        errorMessage: errMsg,
+        logText: job.logBuffer,
+        completedAt: new Date(),
       })
       .where(eq(trainingRuns.id, runId));
   } finally {
-    await fs.rm(localJobDir, { recursive: true, force: true }).catch(() => {});
+    if (job.killTimer) clearTimeout(job.killTimer);
+    activeTrainingJobs.delete(runId);
+    if (keepLocalCheckpointsOnExit) {
+      // Free dataset images while preserving exp/weights/last.pt for instant resume
+      await fs.rm(path.resolve(localJobDir, 'dataset'), { recursive: true, force: true }).catch(() => {});
+    } else {
+      await fs.rm(localJobDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
