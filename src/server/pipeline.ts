@@ -1489,15 +1489,9 @@ export async function runSmartTrainingPipeline(params: {
       .set({ status: 'preprocessing', failureType: null, errorMessage: null })
       .where(eq(trainingRuns.id, runId));
 
-    appendJobLog(
-      job,
-      `Phase 1/3 Preprocessing: memproses ${usableImages.length} gambar dan ${projectAnnotations.length} anotasi...`,
-      'info',
-      true
-    );
-
     const datasetRoot = path.resolve(localJobDir, 'dataset');
     const runsRoot = path.resolve(localJobDir, 'runs');
+    const localDataYaml = path.join(datasetRoot, 'data.yaml');
     for (const splitName of ['train', 'valid', 'test']) {
       await fs.mkdir(path.join(datasetRoot, splitName, 'images'), { recursive: true });
       await fs.mkdir(path.join(datasetRoot, splitName, 'labels'), { recursive: true });
@@ -1772,6 +1766,9 @@ export async function runSmartTrainingPipeline(params: {
 
     const versionPrefix = `projects/${projectId}/versions/v${version.versionNumber}`;
     let processedCount = 0;
+    let skippedNullCount = 0;
+    let failedImgCount = 0;
+    let doneRawCount = 0;
     const firstTrainSample: {
       current: { imgPath: string; lblPath: string; name: string } | null;
     } = { current: null };
@@ -1779,13 +1776,46 @@ export async function runSmartTrainingPipeline(params: {
 
     interface PreparedTrainSample {
       baseName: string;
-      buf: Buffer;
+      localImgPath: string;
       w: number;
       h: number;
       anns: MutableAnn[];
       bucket: string;
     }
     const preparedTrainSamples: PreparedTrainSample[] = [];
+
+    const enabledAugs = augConfigs.filter((a) => a.enabled !== false);
+    const activePrepLabels = prepConfigs
+      .filter((p) => p.enabled !== false)
+      .map((p) => p.step || p.id || 'step');
+
+    const formatDuration = (sec: number): string => {
+      if (!Number.isFinite(sec) || sec <= 0) return '0s';
+      const s = Math.round(sec);
+      if (s < 60) return `${s}s`;
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      return `${m}m ${rem}s`;
+    };
+
+    // Fast path on Resume: if local preprocessed dataset already exists on disk, skip Phase 1 & 2!
+    let reusingLocalDataset = false;
+    if (resumeFromCheckpoint) {
+      try {
+        const st = await fs.stat(localDataYaml);
+        if (st.isFile() && st.size > 0) {
+          reusingLocalDataset = true;
+          appendJobLog(
+            job,
+            `Resume cepat: dataset lokal yang sudah di-preprocess ditemukan (${localDataYaml}) — melewati Phase 1 & Phase 2.`,
+            'info',
+            true
+          );
+        }
+      } catch {
+        reusingLocalDataset = false;
+      }
+    }
 
     const finishFinalTransformsAndSave = async (
       bufInput: Buffer,
@@ -1828,31 +1858,28 @@ export async function runSmartTrainingPipeline(params: {
       }
 
       const preprocessedBuf = await pipeline.jpeg({ quality: 90 }).toBuffer();
-      const prepMeta = await sharp(preprocessedBuf).metadata();
-      const prepW = prepMeta.width || targetW;
-      const prepH = prepMeta.height || targetH;
+      let prepW = origW;
+      let prepH = origH;
+      if (resizeEnabled && (resizeMode === 'fill' || resizeMode === 'cover' || resizeMode === 'contain' || resizeMode === 'fit-reflect')) {
+        prepW = targetW;
+        prepH = targetH;
+      } else {
+        const prepMeta = await sharp(preprocessedBuf).metadata();
+        prepW = prepMeta.width || targetW;
+        prepH = prepMeta.height || targetH;
+      }
 
       if (splitName === 'valid') validImageCount++;
 
-      await putStorageObject(
-        `${versionPrefix}/${splitName}/images/${baseName}.jpg`,
-        preprocessedBuf,
-        'image/jpeg',
-        bucket
-      );
-
       const yoloTxt = formatYoloLabelLines(currentAnns, project.taskType);
-      await putStorageObject(
-        `${versionPrefix}/${splitName}/labels/${baseName}.txt`,
-        Buffer.from(yoloTxt, 'utf-8'),
-        'text/plain',
-        bucket
-      );
 
+      // Write directly to local YOLO workspace (skip redundant per-image RustFS re-uploads)
       const localImgPath = path.join(datasetRoot, splitName, 'images', `${baseName}.jpg`);
       const localLblPath = path.join(datasetRoot, splitName, 'labels', `${baseName}.txt`);
-      await fs.writeFile(localImgPath, preprocessedBuf);
-      await fs.writeFile(localLblPath, yoloTxt, 'utf-8');
+      await Promise.all([
+        fs.writeFile(localImgPath, preprocessedBuf),
+        fs.writeFile(localLblPath, yoloTxt, 'utf-8'),
+      ]);
       if (splitName === 'train' && !firstTrainSample.current) {
         firstTrainSample.current = { imgPath: localImgPath, lblPath: localLblPath, name: baseName };
       }
@@ -1862,7 +1889,7 @@ export async function runSmartTrainingPipeline(params: {
       if (splitName === 'train') {
         preparedTrainSamples.push({
           baseName,
-          buf: preprocessedBuf,
+          localImgPath,
           w: prepW,
           h: prepH,
           anns: currentAnns,
@@ -1871,31 +1898,71 @@ export async function runSmartTrainingPipeline(params: {
       }
     };
 
-    for (const img of usableImages) {
-      throwIfCancelled();
-      try {
-        let baseAnns = annsByImage.get(img.id) || [];
+    if (!reusingLocalDataset) {
+      const splitCounts = usableImages.reduce(
+        (acc, im) => {
+          const sp = im.split === 'valid' || im.split === 'test' ? im.split : 'train';
+          acc[sp]++;
+          return acc;
+        },
+        { train: 0, valid: 0, test: 0 }
+      );
+      appendJobLog(
+        job,
+        `Phase 1/3 Preprocessing: ${usableImages.length} gambar (train: ${splitCounts.train}, valid: ${splitCounts.valid}, test: ${splitCounts.test}) · ${projectAnnotations.length} anotasi · steps: ${activePrepLabels.length ? activePrepLabels.join(', ') : 'none'} · paralel x8 ke disk lokal.`,
+        'info',
+        true
+      );
 
-        // Apply Modify Classes preprocessing
-        if (modifyClassesStep) {
-          const remapped: MutableAnn[] = [];
-          for (const a of baseAnns) {
-            if (omittedSet.has(a.className)) continue;
-            const targetName = remapMap[a.className] || a.className;
-            const newId = effectiveClassIdx.get(targetName);
-            remapped.push({
-              ...a,
-              className: targetName,
-              classId: typeof newId === 'number' ? newId : a.classId,
-            });
+      const prepStartMs = Date.now();
+      let lastPrepLogMs = prepStartMs;
+      const PREP_CONCURRENCY = 8;
+      let cursor = 0;
+
+      const reportPrepProgress = (force = false) => {
+        const now = Date.now();
+        if (!force && now - lastPrepLogMs < 2000 && doneRawCount % 100 !== 0 && doneRawCount !== 10) {
+          return;
+        }
+        lastPrepLogMs = now;
+        const elapsedSec = Math.max(0.05, (now - prepStartMs) / 1000);
+        const speed = doneRawCount / elapsedSec;
+        const remaining = Math.max(0, usableImages.length - doneRawCount);
+        const etaSec = speed > 0 ? remaining / speed : 0;
+        const pct = ((doneRawCount / Math.max(1, usableImages.length)) * 100).toFixed(1);
+        appendJobLog(
+          job,
+          `Phase 1/3 Preprocessing: ${doneRawCount}/${usableImages.length} (${pct}%) · ${speed.toFixed(1)} img/s · ETA ~${formatDuration(etaSec)} · ok: ${processedCount} · skip: ${skippedNullCount} · gagal: ${failedImgCount}`,
+          'info',
+          force
+        );
+      };
+
+      const processOneImage = async (img: (typeof usableImages)[number]) => {
+        try {
+          let baseAnns = annsByImage.get(img.id) || [];
+
+          // Apply Modify Classes preprocessing
+          if (modifyClassesStep) {
+            const remapped: MutableAnn[] = [];
+            for (const a of baseAnns) {
+              if (omittedSet.has(a.className)) continue;
+              const targetName = remapMap[a.className] || a.className;
+              const newId = effectiveClassIdx.get(targetName);
+              remapped.push({
+                ...a,
+                className: targetName,
+                classId: typeof newId === 'number' ? newId : a.classId,
+              });
+            }
+            baseAnns = remapped;
           }
-          baseAnns = remapped;
-        }
 
-        // Apply Filter Null preprocessing
-        if (filterNullStep && baseAnns.length === 0) {
-          continue;
-        }
+          // Apply Filter Null preprocessing
+          if (filterNullStep && baseAnns.length === 0) {
+            skippedNullCount++;
+            return;
+          }
 
         const rawBuf = await getStorageObject(
           img.storageKey,
@@ -2007,45 +2074,86 @@ export async function runSmartTrainingPipeline(params: {
             img.storageBucket
           );
         }
-      } catch (err) {
-        console.warn('[Pipeline] Image preprocess warning:', err);
+        } catch (err) {
+          failedImgCount++;
+          console.warn('[Pipeline] Image preprocess warning:', err);
+        } finally {
+          doneRawCount++;
+          reportPrepProgress(doneRawCount === usableImages.length);
+        }
+      };
+
+      const workers = Array.from(
+        { length: Math.min(PREP_CONCURRENCY, usableImages.length) },
+        async () => {
+          while (true) {
+            throwIfCancelled();
+            const idx = cursor++;
+            if (idx >= usableImages.length) break;
+            await processOneImage(usableImages[idx]);
+          }
+        }
+      );
+      await Promise.all(workers);
+
+      const prepElapsed = (Date.now() - prepStartMs) / 1000;
+      appendJobLog(
+        job,
+        `Phase 1/3 selesai dalam ${formatDuration(prepElapsed)} — ${processedCount} sampel disimpan ke disk lokal (skip null: ${skippedNullCount}, gagal: ${failedImgCount}).`,
+        'info',
+        true
+      );
+
+      // Phase 2: Augmenting Training Split
+      throwIfCancelled();
+      await db
+        .update(trainingRuns)
+        .set({ status: 'augmenting' })
+        .where(eq(trainingRuns.id, runId));
+
+      const trainBaseCount = Math.max(1, preparedTrainSamples.length);
+      const augMultiplier =
+        enabledAugs.length === 0
+          ? 1
+          : Math.max(
+              1,
+              Math.min(
+                5,
+                Math.round(
+                  (version.totalAugmentedImages - version.validCount - version.testCount) /
+                    Math.max(1, version.trainCount || trainBaseCount)
+                ) || 1
+              )
+            );
+      const neededAugVariants = Math.max(0, augMultiplier - 1);
+
+      if (neededAugVariants === 0 || enabledAugs.length === 0 || preparedTrainSamples.length === 0) {
+        appendJobLog(
+          job,
+          'Phase 2/3 Augmenting: dilewati (tidak ada augmentasi offline tambahan yang aktif).',
+          'info',
+          true
+        );
+      } else {
+        appendJobLog(
+          job,
+          `Phase 2/3 Augmenting: membuat ${neededAugVariants}x variasi untuk ${preparedTrainSamples.length} sampel train (total ~${neededAugVariants * preparedTrainSamples.length} file lokal)...`,
+          'info',
+          true
+        );
       }
-    }
 
-    // Phase 2: Augmenting Training Split
-    throwIfCancelled();
-    await db
-      .update(trainingRuns)
-      .set({ status: 'augmenting' })
-      .where(eq(trainingRuns.id, runId));
-    appendJobLog(
-      job,
-      `Phase 2/3 Augmenting: ${preparedTrainSamples.length} sampel train siap diaugmentasi...`,
-      'info',
-      true
-    );
+      const augStartMs = Date.now();
+      let lastAugLogMs = augStartMs;
+      let augSamplesDone = 0;
+      let augFilesWritten = 0;
 
-    const enabledAugs = augConfigs.filter((a) => a.enabled !== false);
-    const trainBaseCount = Math.max(1, preparedTrainSamples.length);
-    const augMultiplier =
-      enabledAugs.length === 0
-        ? 1
-        : Math.max(
-            1,
-            Math.min(
-              5,
-              Math.round(
-                (version.totalAugmentedImages - version.validCount - version.testCount) /
-                  Math.max(1, version.trainCount || trainBaseCount)
-              ) || 1
-            )
-          );
-    const neededAugVariants = Math.max(0, augMultiplier - 1);
-
-    if (neededAugVariants > 0 && enabledAugs.length > 0 && preparedTrainSamples.length > 0) {
-      for (let idxSample = 0; idxSample < preparedTrainSamples.length; idxSample++) {
-        throwIfCancelled();
-        const sample = preparedTrainSamples[idxSample];
+      if (neededAugVariants > 0 && enabledAugs.length > 0 && preparedTrainSamples.length > 0) {
+        for (let idxSample = 0; idxSample < preparedTrainSamples.length; idxSample++) {
+          throwIfCancelled();
+          const baseSample = preparedTrainSamples[idxSample];
+          const sampleBuf = await fs.readFile(baseSample.localImgPath);
+          const sample = { ...baseSample, buf: sampleBuf };
         type AugBuilder = {
           suffix: string;
           run: () => Promise<{ buf: Buffer; anns: MutableAnn[] }>;
@@ -2340,14 +2448,16 @@ export async function runSmartTrainingPipeline(params: {
                     ];
                     const inputs = await Promise.all(
                       picks.map((pk, qi) =>
-                        sharp(pk.buf)
-                          .resize(hw, hh, { fit: 'fill' })
-                          .toBuffer()
-                          .then((input) => ({
-                            input,
-                            left: quads[qi].left,
-                            top: quads[qi].top,
-                          }))
+                        fs.readFile(pk.localImgPath).then((pkBuf) =>
+                          sharp(pkBuf)
+                            .resize(hw, hh, { fit: 'fill' })
+                            .toBuffer()
+                            .then((input) => ({
+                              input,
+                              left: quads[qi].left,
+                              top: quads[qi].top,
+                            }))
+                        )
                       )
                     );
                     const buf = await sharp({
@@ -2485,30 +2595,48 @@ export async function runSmartTrainingPipeline(params: {
             const { buf: augBuf, anns: augAnns } = await b.run();
             const augTxt = formatYoloLabelLines(augAnns, project.taskType);
 
-            await putStorageObject(
-              `${versionPrefix}/train/images/${sample.baseName}_${suffix}.jpg`,
-              augBuf,
-              'image/jpeg',
-              sample.bucket
-            );
-            await putStorageObject(
-              `${versionPrefix}/train/labels/${sample.baseName}_${suffix}.txt`,
-              Buffer.from(augTxt, 'utf-8'),
-              'text/plain',
-              sample.bucket
-            );
-            await fs.writeFile(
-              path.join(datasetRoot, 'train', 'images', `${sample.baseName}_${suffix}.jpg`),
-              augBuf
-            );
-            await fs.writeFile(
-              path.join(datasetRoot, 'train', 'labels', `${sample.baseName}_${suffix}.txt`),
-              augTxt,
-              'utf-8'
-            );
+            await Promise.all([
+              fs.writeFile(
+                path.join(datasetRoot, 'train', 'images', `${sample.baseName}_${suffix}.jpg`),
+                augBuf
+              ),
+              fs.writeFile(
+                path.join(datasetRoot, 'train', 'labels', `${sample.baseName}_${suffix}.txt`),
+                augTxt,
+                'utf-8'
+              ),
+            ]);
+            augFilesWritten++;
           }
         }
+
+        augSamplesDone++;
+        const nowAug = Date.now();
+        if (
+          nowAug - lastAugLogMs >= 2000 ||
+          augSamplesDone % 100 === 0 ||
+          augSamplesDone === preparedTrainSamples.length
+        ) {
+          lastAugLogMs = nowAug;
+          const elapsed = Math.max(0.05, (nowAug - augStartMs) / 1000);
+          const speed = augSamplesDone / elapsed;
+          const etaSec = speed > 0 ? (preparedTrainSamples.length - augSamplesDone) / speed : 0;
+          const pct = ((augSamplesDone / Math.max(1, preparedTrainSamples.length)) * 100).toFixed(1);
+          appendJobLog(
+            job,
+            `Phase 2/3 Augmenting: ${augSamplesDone}/${preparedTrainSamples.length} (${pct}%) · ${augFilesWritten} file dibuat · ${speed.toFixed(1)} img/s · ETA ~${formatDuration(etaSec)}`,
+            'info',
+            augSamplesDone === preparedTrainSamples.length
+          );
+        }
       }
+      const augElapsed = (Date.now() - augStartMs) / 1000;
+      appendJobLog(
+        job,
+        `Phase 2/3 selesai dalam ${formatDuration(augElapsed)} — ${augFilesWritten} gambar augmentasi dibuat.`,
+        'info',
+        true
+      );
     }
 
     // Ensure valid split is never empty for Ultralytics YOLO
@@ -2523,7 +2651,7 @@ export async function runSmartTrainingPipeline(params: {
       );
     }
 
-    // Store data.yaml in RustFS
+    // Store data.yaml in RustFS & locally
     const yamlContent = buildDataYaml(`./${project.slug}`, effectiveClasses);
     const yamlStored = await putStorageObject(
       `${versionPrefix}/data.yaml`,
@@ -2531,7 +2659,6 @@ export async function runSmartTrainingPipeline(params: {
       'text/yaml'
     );
 
-    const localDataYaml = path.join(datasetRoot, 'data.yaml');
     await fs.writeFile(
       localDataYaml,
       buildDataYaml(datasetRoot.replace(/\\/g, '/'), effectiveClasses),
@@ -2542,8 +2669,8 @@ export async function runSmartTrainingPipeline(params: {
       .update(datasetVersions)
       .set({ manifestKey: yamlStored.key })
       .where(eq(datasetVersions.id, versionId));
-
-    await sleep(300);
+    appendJobLog(job, `data.yaml berhasil disiapkan (${effectiveClasses.length} classes).`, 'info', true);
+    } // end !reusingLocalDataset
 
     // Phase 3: Target YOLO Training Epochs
     throwIfCancelled();
@@ -2924,12 +3051,10 @@ export async function runSmartTrainingPipeline(params: {
   } finally {
     if (job.killTimer) clearTimeout(job.killTimer);
     activeTrainingJobs.delete(runId);
-    if (keepLocalCheckpointsOnExit) {
-      // Free dataset images while preserving exp/weights/last.pt for instant resume
-      await fs.rm(path.resolve(localJobDir, 'dataset'), { recursive: true, force: true }).catch(() => {});
-    } else {
+    if (!keepLocalCheckpointsOnExit) {
       await fs.rm(localJobDir, { recursive: true, force: true }).catch(() => {});
     }
+    // When interrupted, keep local dataset + runs/exp/weights/last.pt so Resume skips Phase 1 & 2!
   }
 }
 
