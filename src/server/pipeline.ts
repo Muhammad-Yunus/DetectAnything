@@ -3397,9 +3397,42 @@ export async function runTrainedYoloInference(params: {
   };
 }
 
+function sanitizeExportSegment(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function buildExportBaseFilename(params: {
+  projectName: string;
+  projectSlug: string;
+  versionNumber?: number;
+  versionName?: string | null;
+  targetModel?: string | null;
+}): string {
+  const projectPart =
+    sanitizeExportSegment(params.projectName || params.projectSlug) || 'project';
+  if (typeof params.versionNumber !== 'number') {
+    const modelPart = sanitizeExportSegment(params.targetModel || 'yolo') || 'yolo';
+    return `${projectPart}-${modelPart}`;
+  }
+  const vPrefix = `v${params.versionNumber}`;
+  const cleanName = sanitizeExportSegment(params.versionName || '');
+  const versionPart = cleanName
+    ? cleanName.startsWith(vPrefix)
+      ? cleanName
+      : `${vPrefix}-${cleanName}`
+    : `${vPrefix}-${sanitizeExportSegment(params.targetModel || 'yolo') || 'yolo'}`;
+  return `${projectPart}-${versionPart}`;
+}
+
 export async function exportProjectTrainedOnnx(params: {
   projectId: string;
   imgsz?: number;
+  versionId?: string;
 }): Promise<{ buffer: Buffer; filename: string; targetModel: string }> {
   const [project] = await db
     .select()
@@ -3414,17 +3447,47 @@ export async function exportProjectTrainedOnnx(params: {
     .where(eq(trainingRuns.projectId, params.projectId))
     .orderBy(desc(trainingRuns.startedAt));
 
-  const ptRun = runs.find(
-    (r) => r.status === 'completed' && r.weightsKey && r.weightsKey.endsWith('.pt')
-  );
+  const versionPtRun = params.versionId
+    ? runs.find(
+        (r) =>
+          r.versionId === params.versionId &&
+          r.status === 'completed' &&
+          r.weightsKey &&
+          r.weightsKey.endsWith('.pt')
+      )
+    : undefined;
+  const ptRun =
+    versionPtRun ||
+    runs.find(
+      (r) => r.status === 'completed' && r.weightsKey && r.weightsKey.endsWith('.pt')
+    );
   if (!ptRun || !ptRun.weightsKey) {
     throw new Error(
       'Trained .pt model weights are not available yet. Complete YOLO training first before exporting to ONNX.'
     );
   }
 
-  const targetSlug = ptRun.targetModel.toLowerCase();
-  const filename = `${project.slug}-${targetSlug}_best.onnx`;
+  let selectedVer: { versionNumber: number; name: string } | undefined;
+  if (ptRun.versionId) {
+    const [ver] = await db
+      .select({
+        versionNumber: datasetVersions.versionNumber,
+        name: datasetVersions.name,
+      })
+      .from(datasetVersions)
+      .where(eq(datasetVersions.id, ptRun.versionId))
+      .limit(1);
+    if (ver) selectedVer = ver;
+  }
+
+  const exportBase = buildExportBaseFilename({
+    projectName: project.name,
+    projectSlug: project.slug,
+    versionNumber: selectedVer?.versionNumber,
+    versionName: selectedVer?.name,
+    targetModel: ptRun.targetModel,
+  });
+  const filename = `${exportBase}.onnx`;
 
   await fs.mkdir(WEIGHTS_CACHE_ROOT, { recursive: true });
   const localPtPath = path.resolve(WEIGHTS_CACHE_ROOT, `${ptRun.id}_best.pt`);
@@ -3568,14 +3631,48 @@ export async function createDatasetZipStream(params: {
   if (!project) throw new Error('Project not found');
 
   let versionNumber = 1;
+  let versionName: string | null = null;
+  let hasMatchedVersion = false;
   if (versionId) {
     const [ver] = await db
       .select()
       .from(datasetVersions)
       .where(eq(datasetVersions.id, versionId))
       .limit(1);
-    if (ver) versionNumber = ver.versionNumber;
+    if (ver) {
+      versionNumber = ver.versionNumber;
+      versionName = ver.name;
+      hasMatchedVersion = true;
+    }
   }
+
+  const runs = await db
+    .select()
+    .from(trainingRuns)
+    .where(eq(trainingRuns.projectId, projectId))
+    .orderBy(desc(trainingRuns.startedAt));
+
+  const versionRun = versionId
+    ? runs.find((r) => r.versionId === versionId)
+    : undefined;
+  const bestRun = versionId
+    ? versionRun?.weightsKey
+      ? versionRun
+      : undefined
+    : runs.find(
+        (r) => r.status === 'completed' && r.weightsKey && r.weightsKey.endsWith('.pt')
+      ) || runs.find((r) => Boolean(r.weightsKey));
+
+  const exportTaskType = versionRun?.taskType || bestRun?.taskType || project.taskType;
+  const exportTargetModel =
+    versionRun?.targetModel || bestRun?.targetModel || project.targetModel;
+  const exportBase = buildExportBaseFilename({
+    projectName: project.name,
+    projectSlug: project.slug,
+    versionNumber: hasMatchedVersion ? versionNumber : undefined,
+    versionName: hasMatchedVersion ? versionName : undefined,
+    targetModel: exportTargetModel,
+  });
 
   const archive = new ZipArchive({
     zlib: { level: scope === 'weights' ? 6 : 1 },
@@ -3621,7 +3718,7 @@ export async function createDatasetZipStream(params: {
 
         const labelTxt = formatYoloLabelLines(
           annsByImg.get(img.id) || [],
-          project.taskType
+          exportTaskType
         );
         archive.append(labelTxt, { name: `${img.split}/labels/${baseName}.txt` });
       } catch {
@@ -3629,16 +3726,6 @@ export async function createDatasetZipStream(params: {
       }
     }
   }
-
-  const runs = await db
-    .select()
-    .from(trainingRuns)
-    .where(eq(trainingRuns.projectId, projectId))
-    .orderBy(desc(trainingRuns.startedAt));
-  const bestRun =
-    runs.find(
-      (r) => r.status === 'completed' && r.weightsKey && r.weightsKey.endsWith('.pt')
-    ) || runs.find((r) => Boolean(r.weightsKey));
 
   if (bestRun?.weightsKey) {
     try {
@@ -3654,15 +3741,22 @@ export async function createDatasetZipStream(params: {
     }
   }
 
+  const trainingStatusLabel = versionRun
+    ? versionRun.status === 'failed' && versionRun.failureType === 'server_shutdown'
+      ? 'failed (server_shutdown)'
+      : versionRun.status
+    : 'none';
+
   const readmeText = [
     `DetectAnything Export Bundle`,
     `Project: ${project.name}`,
     `Bundle: ${scope === 'weights' ? 'Weights + data.yaml only' : 'Full Dataset + Weights'}`,
     `Format: ${format}`,
-    `Task: ${project.taskType}`,
+    `Task: ${exportTaskType}`,
     `Autodistill Base Model: ${project.baseModel}`,
-    `Target YOLO Architecture: ${project.targetModel}`,
-    `Version: v${versionNumber}`,
+    `Target YOLO Architecture: ${exportTargetModel}`,
+    `Version: v${versionNumber}${versionName ? ` (${versionName})` : ''}`,
+    `Training Status: ${trainingStatusLabel}`,
     ...(scope === 'full' ? [`Images: ${imageCount}`] : []),
     `Classes: ${project.classes.map((c) => c.name).join(', ')}`,
     `Exported: ${new Date().toISOString()}`,
@@ -3674,7 +3768,7 @@ export async function createDatasetZipStream(params: {
     archive,
     filename:
       scope === 'weights'
-        ? `${project.slug}-v${versionNumber}-weights-yaml.zip`
-        : `${project.slug}-v${versionNumber}-${format.toLowerCase()}.zip`,
+        ? `${exportBase}-weights-yaml.zip`
+        : `${exportBase}-${format.toLowerCase()}.zip`,
   };
 }

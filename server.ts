@@ -2415,6 +2415,7 @@ async function startServer() {
         });
 
         res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
         res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
         archive.pipe(res);
       } catch (err) {
@@ -2442,13 +2443,19 @@ async function startServer() {
         const imgsz = Number.isFinite(rawImgsz)
           ? Math.max(256, Math.min(1280, Math.round(rawImgsz)))
           : 640;
+        const versionId =
+          typeof req.query?.versionId === 'string' && isValidUuid(req.query.versionId)
+            ? req.query.versionId
+            : undefined;
 
         const { buffer, filename } = await exportProjectTrainedOnnx({
           projectId: proj.id,
           imgsz,
+          versionId,
         });
 
         res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
         res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
         res.send(buffer);
       } catch (err) {

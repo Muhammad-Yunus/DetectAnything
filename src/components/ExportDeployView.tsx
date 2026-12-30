@@ -14,6 +14,11 @@ import {
   Pause,
   Package,
   FileCode2,
+  ChevronDown,
+  CheckCircle2,
+  XCircle,
+  StopCircle,
+  MinusCircle,
 } from 'lucide-react';
 import { apiFetch, buildAuthHeaders, getAuthToken } from '../lib/api';
 import type {
@@ -85,6 +90,170 @@ function encodeBinaryFrame(jpegBuf: ArrayBuffer, seq: number): ArrayBuffer {
 
 const EXPORT_FORMATS = ['YOLOv11', 'YOLOv8', 'YOLOv5', 'YOLO-NAS'];
 
+function sanitizeDownloadSegment(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function buildVersionExportBase(
+  project: Project,
+  version: DatasetVersion | undefined,
+  run: TrainingRun | undefined
+): string {
+  const projectPart = sanitizeDownloadSegment(project.name || project.slug) || 'project';
+  if (!version) {
+    const modelPart = sanitizeDownloadSegment(run?.targetModel || project.targetModel) || 'yolo';
+    return `${projectPart}-${modelPart}`;
+  }
+  const rawName = (version.name || '').trim();
+  const vPrefix = `v${version.versionNumber}`;
+  const cleanName = sanitizeDownloadSegment(rawName);
+  const versionPart = cleanName
+    ? cleanName.startsWith(vPrefix)
+      ? cleanName
+      : `${vPrefix}-${cleanName}`
+    : `${vPrefix}-${sanitizeDownloadSegment(run?.targetModel || project.targetModel) || 'yolo'}`;
+  return `${projectPart}-${versionPart}`;
+}
+
+function extractFilenameFromHeader(header: string | null): string | null {
+  if (!header) return null;
+  const utfMatch = header.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utfMatch?.[1]) {
+    try {
+      return decodeURIComponent(utfMatch[1].trim());
+    } catch {
+      // fallback to quoted match
+    }
+  }
+  const match = header.match(/filename="([^"]+)"/i) || header.match(/filename=([^;]+)/i);
+  return match?.[1] ? match[1].trim().replace(/^["']|["']$/g, '') : null;
+}
+
+function getLatestRunForVersion(
+  runs: TrainingRun[],
+  versionId: string
+): TrainingRun | undefined {
+  let latest: TrainingRun | undefined;
+  let latestTs = -1;
+  for (const r of runs) {
+    if (r.versionId !== versionId) continue;
+    const ts = Date.parse(r.startedAt || '') || 0;
+    if (!latest || ts >= latestTs) {
+      latest = r;
+      latestTs = ts;
+    }
+  }
+  return latest;
+}
+
+interface VersionStatusMeta {
+  shortLabel: string;
+  detailLabel: string;
+  tone: 'success' | 'running' | 'failed' | 'terminated' | 'idle';
+}
+
+function getVersionStatusMeta(run: TrainingRun | undefined): VersionStatusMeta {
+  if (!run) {
+    return {
+      shortLabel: 'No Training',
+      detailLabel: 'Belum ada proses training pada versi ini.',
+      tone: 'idle',
+    };
+  }
+  if (run.status === 'completed') {
+    const mapPct =
+      Number.isFinite(run.map50) && run.map50 > 0
+        ? ` · mAP50 ${(run.map50 * 100).toFixed(1)}%`
+        : '';
+    return {
+      shortLabel: 'Success',
+      detailLabel: `Training selesai (${run.targetModel}${mapPct}). Siap didownload.`,
+      tone: 'success',
+    };
+  }
+  if (run.status === 'queued') {
+    return {
+      shortLabel: 'On Progress · Queued',
+      detailLabel: `Menunggu antrean training (${run.targetModel}).`,
+      tone: 'running',
+    };
+  }
+  if (
+    run.status === 'preprocessing' ||
+    run.status === 'augmenting' ||
+    run.status === 'training'
+  ) {
+    const phase =
+      run.status === 'preprocessing'
+        ? 'Preprocessing'
+        : run.status === 'augmenting'
+        ? 'Augmenting'
+        : `Training ${run.currentEpoch}/${run.totalEpochs}`;
+    return {
+      shortLabel: `On Progress · ${phase}`,
+      detailLabel: `Proses masih berjalan (${run.targetModel} · ${phase}).`,
+      tone: 'running',
+    };
+  }
+  if (run.status === 'terminated') {
+    return {
+      shortLabel: 'Terminated',
+      detailLabel: `Training dihentikan manual (${run.targetModel} · epoch ${run.currentEpoch}/${run.totalEpochs}).`,
+      tone: 'terminated',
+    };
+  }
+  if (run.failureType === 'server_shutdown') {
+    return {
+      shortLabel: 'Failed (Shutdown)',
+      detailLabel: `Training terhenti karena server shutdown (${run.targetModel} · epoch ${run.currentEpoch}/${run.totalEpochs}).`,
+      tone: 'failed',
+    };
+  }
+  return {
+    shortLabel: 'Failed',
+    detailLabel: `Training gagal (${run.targetModel}${run.errorMessage ? ` · ${run.errorMessage.slice(0, 80)}` : ''}).`,
+    tone: 'failed',
+  };
+}
+
+function getStatusTextClass(tone: VersionStatusMeta['tone']): string {
+  switch (tone) {
+    case 'success':
+      return 'text-emerald-700';
+    case 'running':
+      return 'text-amber-700';
+    case 'failed':
+      return 'text-red-600';
+    case 'terminated':
+      return 'text-orange-600';
+    default:
+      return 'text-slate-500';
+  }
+}
+
+function renderStatusSymbol(
+  tone: VersionStatusMeta['tone'],
+  sizeClass = 'w-4 h-4'
+) {
+  switch (tone) {
+    case 'success':
+      return <CheckCircle2 className={`${sizeClass} text-emerald-600 shrink-0`} />;
+    case 'running':
+      return <Loader2 className={`${sizeClass} text-amber-500 animate-spin shrink-0`} />;
+    case 'failed':
+      return <XCircle className={`${sizeClass} text-red-600 shrink-0`} />;
+    case 'terminated':
+      return <StopCircle className={`${sizeClass} text-orange-500 shrink-0`} />;
+    default:
+      return <MinusCircle className={`${sizeClass} text-slate-400 shrink-0`} />;
+  }
+}
+
 export function ExportDeployView({
   project,
   versions,
@@ -101,11 +270,47 @@ export function ExportDeployView({
   const [selectedVersionId, setSelectedVersionId] = useState(
     initialVersionId || versions[0]?.id || ''
   );
+  const [versionDropdownOpen, setVersionDropdownOpen] = useState(false);
+  const versionDropdownRef = useRef<HTMLDivElement | null>(null);
   const [downloadingScope, setDownloadingScope] = useState<'full' | 'weights' | null>(null);
   const [downloadingOnnx, setDownloadingOnnx] = useState(false);
   const [snippetTab, setSnippetTab] = useState<'onnx' | 'train'>('onnx');
   const [copied, setCopied] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!versionDropdownOpen) return;
+    function handlePointerDown(e: MouseEvent) {
+      if (
+        versionDropdownRef.current &&
+        !versionDropdownRef.current.contains(e.target as Node)
+      ) {
+        setVersionDropdownOpen(false);
+      }
+    }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setVersionDropdownOpen(false);
+    }
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [versionDropdownOpen]);
+
+  useEffect(() => {
+    if (initialVersionId && versions.some((v) => v.id === initialVersionId)) {
+      setSelectedVersionId(initialVersionId);
+      return;
+    }
+    if (
+      versions.length > 0 &&
+      (!selectedVersionId || !versions.some((v) => v.id === selectedVersionId))
+    ) {
+      setSelectedVersionId(versions[0].id);
+    }
+  }, [initialVersionId, versions, selectedVersionId]);
 
   // Shared Sandbox Inference Controls
   const [sourceMode, setSourceMode] = useState<TestSourceMode>('upload');
@@ -231,9 +436,24 @@ export function ExportDeployView({
     };
   }, [project.id]);
 
-  const latestTrainedPt = trainingRuns.find(
-    (r) => r.status === 'completed' && Boolean(r.weightsKey?.endsWith('.pt'))
-  );
+  const selectedVersion = versions.find((v) => v.id === selectedVersionId);
+  const selectedVersionRun = selectedVersionId
+    ? getLatestRunForVersion(trainingRuns, selectedVersionId)
+    : undefined;
+  const selectedVersionStatus = getVersionStatusMeta(selectedVersionRun);
+
+  const selectedVersionPt =
+    selectedVersionRun &&
+    selectedVersionRun.status === 'completed' &&
+    Boolean(selectedVersionRun.weightsKey?.endsWith('.pt'))
+      ? selectedVersionRun
+      : undefined;
+
+  const latestTrainedPt =
+    selectedVersionPt ||
+    trainingRuns.find(
+      (r) => r.status === 'completed' && Boolean(r.weightsKey?.endsWith('.pt'))
+    );
   const activeTargetName = latestTrainedPt?.targetModel || project.targetModel;
   const activePtFilename = `${activeTargetName.toLowerCase()}_best.pt`;
 
@@ -280,13 +500,22 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
         throw new Error(errJson?.error || 'Export download failed');
       }
       const blob = await res.blob();
+      const headerFilename = extractFilenameFromHeader(
+        res.headers.get('Content-Disposition')
+      );
+      const exportBase = buildVersionExportBase(
+        project,
+        selectedVersion,
+        selectedVersionRun
+      );
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download =
-        scope === 'weights'
-          ? `${project.slug}-weights-yaml.zip`
-          : `${project.slug}-${format.toLowerCase()}.zip`;
+        headerFilename ||
+        (scope === 'weights'
+          ? `${exportBase}-weights-yaml.zip`
+          : `${exportBase}-${format.toLowerCase()}.zip`);
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -304,8 +533,11 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
     setDownloadingOnnx(true);
     setDownloadError(null);
     try {
+      const qs = new URLSearchParams({ imgsz: '640' });
+      if (selectedVersionId) qs.set('versionId', selectedVersionId);
+
       const res = await fetch(
-        `/api/projects/${project.id}/export-onnx?imgsz=640`,
+        `/api/projects/${project.id}/export-onnx?${qs.toString()}`,
         {
           headers: buildAuthHeaders(),
           credentials: 'include',
@@ -316,10 +548,18 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
         throw new Error(errJson?.error || 'Failed to export ONNX model');
       }
       const blob = await res.blob();
+      const headerFilename = extractFilenameFromHeader(
+        res.headers.get('Content-Disposition')
+      );
+      const exportBase = buildVersionExportBase(
+        project,
+        selectedVersion,
+        selectedVersionRun
+      );
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${project.slug}-${activeTargetName.toLowerCase()}_best.onnx`;
+      a.download = headerFilename || `${exportBase}.onnx`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -1020,21 +1260,121 @@ preds = model.predict("sample.jpg", conf=${confThreshold.toFixed(2)}, device="${
             </div>
 
             {versions.length > 0 && (
-              <div>
+              <div ref={versionDropdownRef} className="relative">
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                   Dataset Version
                 </label>
-                <select
-                  value={selectedVersionId}
-                  onChange={(e) => setSelectedVersionId(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm bg-white focus:border-[#6927FF] focus:outline-none"
+
+                <button
+                  type="button"
+                  aria-haspopup="listbox"
+                  aria-expanded={versionDropdownOpen}
+                  onClick={() => setVersionDropdownOpen((prev) => !prev)}
+                  className={`w-full rounded-lg border px-3.5 py-2 text-sm bg-white flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                    versionDropdownOpen
+                      ? 'border-[#6927FF] ring-2 ring-[#6927FF]/15'
+                      : 'border-slate-300 hover:border-slate-400'
+                  }`}
                 >
-                  {versions.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      v{v.versionNumber} · {v.name} ({v.totalAugmentedImages} imgs)
-                    </option>
-                  ))}
-                </select>
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    {renderStatusSymbol(selectedVersionStatus.tone)}
+                    <span className="truncate font-medium text-slate-900">
+                      {selectedVersion
+                        ? `v${selectedVersion.versionNumber} · ${selectedVersion.name}`
+                        : 'Select version'}
+                    </span>
+                    {selectedVersion && (
+                      <span className="text-xs text-slate-400 tabular-nums shrink-0">
+                        ({selectedVersion.totalAugmentedImages} imgs)
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`text-xs font-semibold ${getStatusTextClass(
+                        selectedVersionStatus.tone
+                      )}`}
+                    >
+                      {selectedVersionStatus.shortLabel}
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 text-slate-400 transition-transform ${
+                        versionDropdownOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </div>
+                </button>
+
+                {versionDropdownOpen && (
+                  <div
+                    role="listbox"
+                    className="absolute z-30 mt-1.5 w-full rounded-lg border border-slate-200 bg-white shadow-lg max-h-72 overflow-y-auto divide-y divide-slate-100"
+                  >
+                    {versions.map((v) => {
+                      const verRun = getLatestRunForVersion(trainingRuns, v.id);
+                      const statusMeta = getVersionStatusMeta(verRun);
+                      const isSelected = v.id === selectedVersionId;
+                      return (
+                        <button
+                          key={v.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => {
+                            setSelectedVersionId(v.id);
+                            setVersionDropdownOpen(false);
+                          }}
+                          className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#6927FF]/8'
+                              : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            {renderStatusSymbol(statusMeta.tone)}
+                            <div className="min-w-0 flex items-baseline gap-1.5">
+                              <span className="text-sm font-medium text-slate-900 truncate">
+                                v{v.versionNumber} · {v.name}
+                              </span>
+                              <span className="text-xs text-slate-400 tabular-nums shrink-0">
+                                ({v.totalAugmentedImages} imgs)
+                              </span>
+                            </div>
+                          </div>
+                          <span
+                            className={`text-xs font-semibold shrink-0 ${getStatusTextClass(
+                              statusMeta.tone
+                            )}`}
+                          >
+                            {statusMeta.shortLabel}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div
+                  className={`mt-2 rounded-md border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
+                    selectedVersionStatus.tone === 'success'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : selectedVersionStatus.tone === 'running'
+                      ? 'border-amber-200 bg-amber-50 text-amber-800'
+                      : selectedVersionStatus.tone === 'failed'
+                      ? 'border-red-200 bg-red-50 text-red-700'
+                      : selectedVersionStatus.tone === 'terminated'
+                      ? 'border-orange-200 bg-orange-50 text-orange-800'
+                      : 'border-slate-200 bg-slate-50 text-slate-600'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {renderStatusSymbol(selectedVersionStatus.tone, 'w-3.5 h-3.5')}
+                    <span className="truncate">{selectedVersionStatus.detailLabel}</span>
+                  </div>
+                  <span className="font-mono font-semibold text-[11px] shrink-0">
+                    {selectedVersionStatus.shortLabel}
+                  </span>
+                </div>
               </div>
             )}
 
