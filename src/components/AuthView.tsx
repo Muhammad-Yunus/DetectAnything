@@ -56,7 +56,7 @@ export function AuthView({
           </div>
 
           <h1 className="font-display text-3xl font-bold tracking-tight mt-10 leading-tight text-balance">
-            SAM Autodistill to YOLOv11 in one streamlined pipeline.
+            SAM Autodistill to YOLO in one streamlined pipeline.
           </h1>
           <p className="text-slate-300 text-sm leading-relaxed mt-4">
             Upload your object dataset with chunked transfers, auto-label using natural language prompts, apply automated preprocessing and smart augmentation, and train production YOLO models with full metrics reports.

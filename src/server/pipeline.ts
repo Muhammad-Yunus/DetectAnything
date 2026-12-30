@@ -1043,10 +1043,34 @@ export function formatYoloLabelLines(
         .join(' ');
       lines.push(`${ann.classId} ${coords}`);
     } else {
-      const cx = Math.min(1, Math.max(0, ann.x + ann.w / 2));
-      const cy = Math.min(1, Math.max(0, ann.y + ann.h / 2));
-      const w = Math.min(1, Math.max(0.001, ann.w));
-      const h = Math.min(1, Math.max(0.001, ann.h));
+      let bx = ann.x;
+      let by = ann.y;
+      let bw = ann.w;
+      let bh = ann.h;
+      if (ann.points && ann.points.length >= 3) {
+        let minX = 1;
+        let minY = 1;
+        let maxX = 0;
+        let maxY = 0;
+        for (const p of ann.points) {
+          const px = Math.min(1, Math.max(0, p.x));
+          const py = Math.min(1, Math.max(0, p.y));
+          if (px < minX) minX = px;
+          if (py < minY) minY = py;
+          if (px > maxX) maxX = px;
+          if (py > maxY) maxY = py;
+        }
+        if (maxX > minX && maxY > minY) {
+          bx = minX;
+          by = minY;
+          bw = maxX - minX;
+          bh = maxY - minY;
+        }
+      }
+      const cx = Math.min(1, Math.max(0, bx + bw / 2));
+      const cy = Math.min(1, Math.max(0, by + bh / 2));
+      const w = Math.min(1, Math.max(0.001, bw));
+      const h = Math.min(1, Math.max(0.001, bh));
       lines.push(
         `${ann.classId} ${cx.toFixed(6)} ${cy.toFixed(6)} ${w.toFixed(6)} ${h.toFixed(6)}`
       );
@@ -1463,11 +1487,20 @@ export async function runSmartTrainingPipeline(params: {
     job.checkpointKey = run.checkpointKey || null;
     job.lastCheckpointEpoch = run.checkpointEpoch || 0;
 
+    const effectiveTaskType =
+      run.taskType === 'object-detection' ? 'object-detection' : project.taskType;
+    const taskLogLabel =
+      effectiveTaskType === 'instance-segmentation'
+        ? 'Instance Segmentation'
+        : project.taskType === 'instance-segmentation'
+        ? 'Object Detection (Box dari Mask)'
+        : 'Object Detection';
+
     appendJobLog(
       job,
       resumeFromCheckpoint
-        ? `Melanjutkan training v${version.versionNumber} (${run.targetModel}, target ${run.totalEpochs} epoch)...`
-        : `Memulai training v${version.versionNumber} (${run.targetModel}, ${run.totalEpochs} epoch)...`,
+        ? `Melanjutkan training v${version.versionNumber} (${run.targetModel}, ${taskLogLabel}, target ${run.totalEpochs} epoch)...`
+        : `Memulai training v${version.versionNumber} (${run.targetModel}, ${taskLogLabel}, ${run.totalEpochs} epoch)...`,
       'info',
       true
     );
@@ -1871,7 +1904,7 @@ export async function runSmartTrainingPipeline(params: {
 
       if (splitName === 'valid') validImageCount++;
 
-      const yoloTxt = formatYoloLabelLines(currentAnns, project.taskType);
+      const yoloTxt = formatYoloLabelLines(currentAnns, effectiveTaskType);
 
       // Write directly to local YOLO workspace (skip redundant per-image RustFS re-uploads)
       const localImgPath = path.join(datasetRoot, splitName, 'images', `${baseName}.jpg`);
@@ -2593,7 +2626,7 @@ export async function runSmartTrainingPipeline(params: {
             const b = builders[slot % builders.length];
             const suffix = slot < builders.length ? b.suffix : `${b.suffix}_${slot + 1}`;
             const { buf: augBuf, anns: augAnns } = await b.run();
-            const augTxt = formatYoloLabelLines(augAnns, project.taskType);
+            const augTxt = formatYoloLabelLines(augAnns, effectiveTaskType);
 
             await Promise.all([
               fs.writeFile(
@@ -2754,7 +2787,7 @@ export async function runSmartTrainingPipeline(params: {
     if (hw.yoloTrainReady && hw.pythonBin) {
       appendJobLog(
         job,
-        `Phase 3/3 Training: menjalankan Ultralytics YOLO (${run.targetModel}, ${hw.device.toUpperCase()}) untuk ${totalEpochs} epoch...`,
+        `Phase 3/3 Training: menjalankan Ultralytics YOLO (${run.targetModel}, ${taskLogLabel}, ${hw.device.toUpperCase()}) untuk ${totalEpochs} epoch...`,
         'info',
         true
       );
@@ -2762,7 +2795,7 @@ export async function runSmartTrainingPipeline(params: {
         pythonBin: hw.pythonBin,
         dataYamlPath: localDataYaml,
         targetModel: run.targetModel,
-        taskType: project.taskType,
+        taskType: effectiveTaskType,
         totalEpochs,
         runsDir: runsRoot,
         runId,
@@ -2960,7 +2993,7 @@ export async function runSmartTrainingPipeline(params: {
       version: `v${version.versionNumber}`,
       baseTeacherModel: project.baseModel,
       targetStudentModel: run.targetModel,
-      taskType: project.taskType,
+      taskType: effectiveTaskType,
       classes: effectiveClasses,
       datasetImagesProcessed: processedCount,
       totalAugmentedImages: version.totalAugmentedImages,

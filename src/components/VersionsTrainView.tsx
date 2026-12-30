@@ -70,6 +70,12 @@ export function VersionsTrainView({
   onExportVersion,
 }: VersionsTrainViewProps) {
   const [targetModel, setTargetModel] = useState(project.targetModel);
+  const canSwitchToBoxOnly =
+    project.taskType === 'instance-segmentation' &&
+    project.baseModel.toLowerCase().trim() !== 'grounding dino';
+  const [trainTaskType, setTrainTaskType] = useState<Project['taskType']>(
+    project.taskType
+  );
   const [epochs, setEpochs] = useState(50);
   const [versionName, setVersionName] = useState('');
   const [batchSize, setBatchSize] = useState<number>(0); // 0 = auto GPU VRAM
@@ -101,7 +107,8 @@ export function VersionsTrainView({
 
   useEffect(() => {
     setTargetModel(project.targetModel);
-  }, [project.id, project.targetModel]);
+    setTrainTaskType(project.taskType);
+  }, [project.id, project.targetModel, project.taskType]);
 
   useEffect(() => {
     if (!smartPlan) return;
@@ -248,6 +255,7 @@ export function VersionsTrainView({
         method: 'POST',
         body: JSON.stringify({
           targetModel,
+          trainTaskType: canSwitchToBoxOnly ? trainTaskType : project.taskType,
           epochs,
           versionName: versionName.trim() || undefined,
           imgsz: syncedImgsz,
@@ -719,7 +727,11 @@ export function VersionsTrainView({
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div
+                  className={`grid grid-cols-1 sm:grid-cols-2 ${
+                    canSwitchToBoxOnly ? 'lg:grid-cols-5' : 'lg:grid-cols-4'
+                  } gap-4`}
+                >
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                       Version Label (Optional)
@@ -728,7 +740,11 @@ export function VersionsTrainView({
                       type="text"
                       value={versionName}
                       onChange={(e) => setVersionName(e.target.value)}
-                      placeholder={`v${versions.length + 1}-${targetModel.toLowerCase()}`}
+                      placeholder={`v${versions.length + 1}-${targetModel.toLowerCase()}${
+                        canSwitchToBoxOnly && trainTaskType === 'object-detection'
+                          ? '-box'
+                          : ''
+                      }`}
                       maxLength={64}
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-[#6927FF] focus:outline-none"
                     />
@@ -750,6 +766,28 @@ export function VersionsTrainView({
                       ))}
                     </select>
                   </div>
+
+                  {canSwitchToBoxOnly && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Training Output
+                      </label>
+                      <select
+                        value={trainTaskType}
+                        onChange={(e) =>
+                          setTrainTaskType(e.target.value as Project['taskType'])
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-[#6927FF] focus:outline-none"
+                      >
+                        <option value="instance-segmentation">
+                          Segmentation (Mask)
+                        </option>
+                        <option value="object-detection">
+                          Object Detection (Box)
+                        </option>
+                      </select>
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -791,7 +829,22 @@ export function VersionsTrainView({
                       Output: <span className="font-mono text-slate-800">{expectedTotal} images</span> ·{' '}
                       <span className="font-mono text-slate-800">{syncedImgsz}px</span> ·{' '}
                       <span className="font-mono text-slate-800">{epochs} epochs</span>
+                      {canSwitchToBoxOnly && (
+                        <>
+                          {' '}·{' '}
+                          <span className="font-mono text-[#5B21B6]">
+                            {trainTaskType === 'object-detection'
+                              ? 'Box Only'
+                              : 'Segmentation'}
+                          </span>
+                        </>
+                      )}
                     </div>
+                    {canSwitchToBoxOnly && trainTaskType === 'object-detection' && (
+                      <div className="text-[11px] text-slate-500">
+                        Mask anotasi SAM akan dikonversi otomatis menjadi bounding box ketat untuk training deteksi.
+                      </div>
+                    )}
                     <div className="text-[11px] font-mono text-slate-500">
                       {visionStatus?.yoloTrainReady
                         ? `Runtime: Ultralytics CUDA/GPU (${visionStatus.gpuName || visionStatus.device.toUpperCase()}) → best.pt`
@@ -813,7 +866,12 @@ export function VersionsTrainView({
                     ) : (
                       <>
                         <Play className="w-4 h-4" />
-                        <span>Generate & Train {targetModel}</span>
+                        <span>
+                          Generate & Train {targetModel}
+                          {canSwitchToBoxOnly && trainTaskType === 'object-detection'
+                            ? ' (Box)'
+                            : ''}
+                        </span>
                       </>
                     )}
                   </button>

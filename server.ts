@@ -2099,11 +2099,19 @@ async function startServer() {
         const medianWidth = widths[Math.floor(widths.length / 2)] || 640;
         const medianHeight = heights[Math.floor(heights.length / 2)] || 640;
 
+        const canOverrideToBox =
+          proj.taskType === 'instance-segmentation' &&
+          proj.baseModel.toLowerCase().trim() !== 'grounding dino';
+        const trainTaskType =
+          canOverrideToBox && req.body?.trainTaskType === 'object-detection'
+            ? 'object-detection'
+            : proj.taskType;
+
         const plan = resolvePipelinePlan({
           imageCount: usableImages.length,
           medianWidth,
           medianHeight,
-          taskType: proj.taskType,
+          taskType: trainTaskType,
           preprocessingOverride: req.body?.preprocessing,
           augmentationOverride: req.body?.augmentation,
           multiplierOverride: req.body?.multiplier,
@@ -2183,7 +2191,7 @@ async function startServer() {
             versionId: version.id,
             targetModel,
             baseModel: proj.baseModel,
-            taskType: proj.taskType,
+            taskType: trainTaskType,
             status: 'queued',
             currentEpoch: 0,
             totalEpochs,
